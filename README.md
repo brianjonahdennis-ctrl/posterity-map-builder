@@ -17,4 +17,6 @@ limited to the `posterity-world` bucket, Object Read & Write).
 - Map data © OpenStreetMap contributors (ODbL), via the Overture Maps Foundation
   (https://overturemaps.org; release pinned in `drive3d/fetch.py`). Building outlines in Overture also come
   from Google Open Buildings (CC BY 4.0 / ODbL) and Microsoft Building Footprints (ODbL).
+- Extra roads that OpenStreetMap lacks: Microsoft Road Detections (ODbL)
+  (https://github.com/microsoft/RoadDetections; `drive3d/extra_roads.py`, credited in each build's index).
 - Trees and bushes: Kenney Nature Kit, CC0 (`assets/kenney-nature-kit/License.txt`).

@@ -107,6 +107,58 @@ def fetch_road_names(bbox, name: str, out_root: Path | None = None) -> Path:
     return dest
 
 
+def _stream(dset, cols, flt, dest: Path, label: str):
+    """Write the rows of dset matching flt (columns `cols`) to dest via a .part file; returns rows written."""
+    t = time.time()
+    tmp = dest.with_name(dest.name + f".{os.getpid()}.part")
+    writer, n = None, 0
+    for batch in dset.to_batches(columns=cols, filter=flt, batch_size=65536):
+        if batch.num_rows == 0:
+            continue
+        if writer is None:
+            writer = pq.ParquetWriter(tmp, batch.schema, compression="zstd")
+        writer.write_batch(batch)
+        n += batch.num_rows
+    if writer is None:
+        return 0
+    writer.close()
+    os.replace(tmp, dest)
+    print(f"  {label}: {n:,} rows in {time.time() - t:.0f}s", flush=True)
+    return n
+
+
+def fetch_power(bbox, name: str, out_root: Path | None = None) -> Path:
+    """Power infrastructure (Overture base/infrastructure, subtype power: lines, minor lines, towers, poles,
+    substations...) for the high-voltage lines and pylons in furniture.py. Writes .cache/<name>/power.parquet."""
+    dest = (out_root or HERE / ".cache") / name / "power.parquet"
+    if dest.exists():
+        print(f"  power: cached ({dest})")
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dset = ds.dataset(f"{BUCKET}/release/{RELEASE}/theme=base/type=infrastructure/", filesystem=s3fs(), format="parquet")
+    cols = {"id": pc.field("id"), "subtype": pc.field("subtype"), "class": pc.field("class"),
+            "height": pc.field("height"), "names": pc.field("names"), "geometry": pc.field("geometry"),
+            "bbox": pc.field("bbox")}
+    _stream(dset, cols, bbox_filter(bbox) & (pc.field("subtype") == "power"), dest, "power")
+    return dest
+
+
+def fetch_divisions(bbox, name: str, out_root: Path | None = None, country: str = "NG") -> Path:
+    """Towns and cities with population (Overture divisions, type division: points) for the town names and
+    distances on km posts and direction signs. Writes .cache/<name>/divisions.parquet."""
+    dest = (out_root or HERE / ".cache") / name / "divisions.parquet"
+    if dest.exists():
+        print(f"  divisions: cached ({dest})")
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dset = ds.dataset(f"{BUCKET}/release/{RELEASE}/theme=divisions/type=division/", filesystem=s3fs(), format="parquet")
+    cols = {"id": pc.field("id"), "names": pc.field("names"), "subtype": pc.field("subtype"), "class": pc.field("class"),
+            "population": pc.field("population"), "country": pc.field("country"), "geometry": pc.field("geometry"),
+            "bbox": pc.field("bbox")}
+    _stream(dset, cols, bbox_filter(bbox) & (pc.field("country") == country), dest, "divisions")
+    return dest
+
+
 def bbox_filter(b):
     x0, y0, x1, y1 = b
     return ((pc.field("bbox", "xmax") >= x0) & (pc.field("bbox", "xmin") <= x1) &

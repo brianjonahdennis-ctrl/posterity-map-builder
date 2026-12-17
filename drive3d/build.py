@@ -24,7 +24,7 @@ from shapely import STRtree
 from shapely.geometry import box as sbox
 
 from . import archetypes as A
-from . import geo, meshes as M, props as PR, style as S
+from . import decks as DK, furniture as FU, geo, meshes as M, props as PR, style as S
 from .glb import Part, write_glb, vertex_normals
 
 HERE = Path(__file__).resolve().parent.parent
@@ -132,7 +132,12 @@ def load(cache: Path, bbox=None):
     segments = {"levels": s.column("level_rules").to_pylist(), "geom": sg, "id": np.array(s.column("id").to_pylist(), dtype=object),
                 "cls": np.array([c or "unknown" for c in s.column("class").to_pylist()], dtype=object),
                 "oneway": np.array(oneway), "surface": np.array(surface, dtype=object), "link": np.array(link),
-                "bridge": bridge}
+                "bridge": bridge,
+                # Overture connectors (shared nodes): [(id, fraction along)], to join ways into one network for
+                # deck heights (decks.py)
+                "conn": [[(c["connector_id"], float(c.get("at") or 0.0)) for c in (cs or [])]
+                         for cs in s.column("connectors").to_pylist()] if "connectors" in s.column_names
+                        else [[] for _ in range(len(sg))]}
     # Street names (segment_names.parquet, fetch.fetch_road_names): id -> primary name, for signs and the HUD.
     names_path = cache / "segment_names.parquet"
     if names_path.exists():
@@ -142,6 +147,7 @@ def load(cache: Path, bbox=None):
     else:
         segments["name"] = np.array([None] * len(segments["id"]), dtype=object)
     _road_widths(cache, bbox, segments)
+    _add_missing_roads(cache, bbox, segments, buildings)
     _attach_places(cache, bbox, buildings)
     rp = cache / "rail.parquet"
     if rp.exists():
@@ -206,76 +212,6 @@ def deck_spans(line, rules):
     return result
 
 
-FLAT = 16.0        # level deck either side of a crossed road's centre line: a dual carriageway and its shoulders
-RAMP_GRADE = 0.07  # approach ramps (smoothstep peaks at 1.5x this)
-CLEARANCE = 5.8   # deck surface above the road it crosses: ~4.8 m free under the 0.8 m fascia
-
-
-def deck_crossings(i, full, spans, Sg, trees):
-    """Where this deck passes over another road: (station, start, end, needed height). Hydra, 2026-12-17:
-    "This bridge is too low to drive under" - a deck shorter than ~190 m never reached 6 m on the smooth
-    profile, so over the Port Harcourt-Aba Expressway it stood about 3 m high, a wall across the road."""
-    out = []
-    for sp in spans:
-        if len(sp) == 3:
-            lo, hi = sp[0] - sp[2], sp[1] + sp[2]
-        else:
-            lo, hi = sp[0], sp[1]
-        lo, hi = max(lo, 0.0), min(hi, full.length)
-        if hi - lo < 4:
-            continue
-        lvl = sp[3] if len(sp) == 4 else 1
-        piece = shapely.ops.substring(full, lo, hi)
-        for j in trees["roads"].query(piece.buffer(1.0)):
-            if j == i or Sg["cls"][j] not in S.DRIVABLE:
-                continue
-            under = max([(r.get("value") or 0) for r in (Sg["levels"][j] or [])] + [0])
-            if under >= lvl:
-                continue
-            x = Sg["geom"][j].intersection(piece)
-            for pt in getattr(x, "geoms", [x]):
-                if pt.is_empty or pt.geom_type != "Point":
-                    continue
-                c = full.project(pt)
-                # A road that meets the deck at its end is a junction, not a road passing underneath.
-                # A road that ends on the deck is a junction, not a road passing underneath. A road that carries on
-                # past the deck is a crossing, even near the deck's ends (QC 2026-12-17: Sagamu interchange 3.8 m).
-                if pt.distance(Sg["geom"][j].boundary) < 3.0:
-                    continue
-                out.append((c, lo, hi, CLEARANCE + 6.0 * under))
-    return out
-
-
-def deck_profile(stations, spans, crossings=(), length=None):
-    # Approximate a 6 m rise. Keep the ramps inside the tagged interval so
-    # ground-level junctions outside that interval retain their original level.
-    # A 3-tuple (start, end, ramp) is a short overpass: flat on [start, end], ramps of `ramp` m outside it.
-    height = np.zeros_like(stations,dtype=float)
-    for sp in spans:
-        if len(sp) == 3:
-            start, end, ramp = sp
-            d = np.maximum(np.maximum(start - stations, stations - end), 0)
-            t = np.clip(1 - d / ramp, 0, 1)
-            height = np.maximum(height, min(6., ramp * .08) * t * t * (3 - 2 * t))
-            continue
-        start, end = sp[0], sp[1]
-        lvl = sp[3] if len(sp) == 4 else 1
-        t = np.clip(np.minimum(stations-start,end-stations)/min(86. * lvl,.42*(end-start)),0,1)
-        height = np.maximum(height, min(6. * lvl,(end-start)*.032)*t*t*(3-2*t))
-    # Full clearance over every road the deck crosses, ramping down to the deck's ends, as steep as needed.
-    # Level over the whole width of the road below (FLAT either side of its centre line), then a ramp no
-    # steeper than RAMP_GRADE. The bridge-tagged part of a flyover is often only its span: the approach
-    # embankments are the same way at ground level, so the ramp climbs along them, up to the way's own ends
-    # (Hydra, 2026-12-17: G.U. Ake flyover, the ramp stood 3 m over the far carriageway of the PH-Aba road).
-    L = float(length if length is not None else (stations.max() if len(stations) else 0.0))
-    for c, lo, hi, need in crossings:
-        want = FLAT + need / RAMP_GRADE
-        run = np.where(stations < c, max(c - lo, min(want, c)), max(hi - c, min(want, L - c)))
-        t = np.clip(1 - (np.abs(stations - c) - FLAT) / np.maximum(run - FLAT, 1.0), 0, 1)
-        height = np.maximum(height, need * t * t * (3 - 2 * t))
-    return height
-
-
 def short_spans(line, rules):
     """Raised intervals shorter than a deck (under 50 m): short bridges over a creek, a rail line or a road."""
     out = []
@@ -283,24 +219,6 @@ def short_spans(line, rules):
         lo, hi = rule.get("between") or [0., 1.]
         if (rule.get("value") or 0) > 0 and 3 <= (hi - lo) * line.length < 50:
             out.append((lo * line.length, hi * line.length))
-    return out
-
-
-def overpass_spans(i, full, short, Sg, trees):
-    """Short spans over a ground-level road become a real overpass: ramps of up to 70 m outside the span,
-    inside this segment, so the road below passes under instead of meeting it at a false junction."""
-    out = []
-    for a, b in short:
-        mid = full.interpolate((a + b) / 2)
-        piece = shapely.ops.substring(full, a, b)
-        under = [j for j in trees["roads"].query(piece.buffer(2.0))
-                 if j != i and Sg["cls"][j] in S.DRIVABLE and not _elevated(j, Sg)
-                 and Sg["geom"][j].intersects(piece.buffer(1.0)) and Sg["geom"][j].distance(mid) < (b - a)]
-        if not under:
-            continue
-        ramp = min(70.0, a, full.length - b)
-        if ramp >= 40.0:
-            out.append((a, b, ramp))
     return out
 
 
@@ -321,6 +239,7 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     walks = Part("walks", roughness=0.9)
     props = Part("props")
     PR.LAMPS.clear()
+    PR.SPOTS.clear()
 
     # Ground, with the rail cuttings under road bridges left open (see _rail_profile).
     cut = _rail_cuttings(tbox, Sg, trees)
@@ -345,6 +264,9 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
 
     # ---- roads
     traffic = []
+    joins = {j: np.array(sorted(v)) for j, v in Sg.get("joins", {}).items() if v}
+    ox_oz = np.array([ox, oz])
+    cut_at = {}     # traffic line -> point indices where it is split (a road detection joins it there)
     piers = []    # flyover pillar footprints, solid for cars on the ground
     for i in trees["roads"].query(tbox):
         cls = Sg["cls"][i]
@@ -361,17 +283,20 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
             PR.furnish(i, Sg["geom"][i], width, bool(ow), ox, oz, tbox, B, Sg, trees, props, walks)
         full = Sg["geom"][i]
         # Every raised road gets its deck (Hydra, 2026-12-16: "several bridges and interchanges are missing from
-        # the game map ... the entire nigeria"): motorways and their slip roads were drawn flat before.
-        spans = deck_spans(full, Sg["levels"][i])
+        # the game map ... the entire nigeria"). Heights come from the whole network (decks.py): a way with no
+        # bridge tag of its own carries a ramp where it leads onto a flyover.
+        net = _G["net"]
+        deck_spans(full, Sg["levels"][i])        # (kept as the per-road hook of terrain_build.py)
+        deck = net.has_deck(i)
         short = short_spans(full, Sg["levels"][i])
-        if short:
-            spans = spans + overpass_spans(i, full, short, Sg, trees)
-        flat_bridges = [sp for sp in short if not any(o[0] <= sp[0] and sp[1] <= o[1] for o in spans)]
         # Bridges tagged without a level (creeks, culverts): level, with parapets.
         if not Sg["levels"][i]:
-            flat_bridges += [(lo * full.length, hi * full.length) for lo, hi in Sg["bridge"][i] if (hi - lo) * full.length >= 3]
+            short += [(lo * full.length, hi * full.length) for lo, hi in Sg["bridge"][i] if (hi - lo) * full.length >= 3]
+        # A short bridge stays a flat bridge with parapets unless it is part of a raised deck.
+        flat_bridges = [sp for sp in short
+                        if not deck or net.height(i, np.linspace(sp[0], sp[1], 5)).max() < 0.3]
         for ln in _lines(full.intersection(tbox)):
-            if spans:
+            if deck:
                 ln = shapely.segmentize(ln, 6.0)
             first = {part:len(part.pos) for part in (roads,paint,kerbs)}
             pts = np.asarray(ln.coords)[:, :2] - [ox, oz]
@@ -389,6 +314,9 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
             stats["road_m"] += ln.length
             traffic.append({"c": cls, "o": 1 if ow else 0, "l": lanes, "w": round(width, 1),
                             "p": np.round(pts, 1).tolist()})
+            if i in joins:
+                cut_at[len(traffic) - 1] = [k for k in range(1, len(pts) - 1)
+                                            if np.min(np.hypot(*(joins[i] - ox_oz - pts[k]).T)) < 0.005]
             if Sg["name"][i]:
                 traffic[-1]["n"] = Sg["name"][i]   # street name
             if not (unpaved or cls in ("track", "service", "residential", "living_street", "unclassified")):
@@ -410,13 +338,13 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
                     r2 = M.dashes(pts, 0.14, py)
                     if r2: paint.add(*r2, S.WHITE_PAINT)
 
-            if spans:
-                cross = deck_crossings(i, full, spans, Sg, trees)
+            if deck:
                 def lift(xz):
-                    points = shapely.points(xz + [ox,oz])
-                    return deck_profile(shapely.line_locate_point(full, points), spans, cross, full.length)
+                    return net.height_at_points(i, xz + [ox, oz])
                 heights = lift(pts)
                 if heights.max() < .01:
+                    if flat_bridges:
+                        _bridge_parapets(pts, full, flat_bridges, width, y, ox, oz, props, i, Sg, trees)
                     continue
                 traffic[-1]["e"] = np.round(heights, 3).tolist()
                 # Keep lane paint and the kerb on the same profile as the driving surface.
@@ -444,9 +372,19 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
             if flat_bridges:
                 _bridge_parapets(pts, full, flat_bridges, width, y, ox, oz, props, i, Sg, trees)
 
+    if cut_at:
+        traffic = _split_lines(traffic, cut_at)
+
     # ---- railways: ballast bed, sleepers and two rails on every line; lines go to the road file for trains
     rail_solid = []
     rails_out = _rails(tbox, ox, oz, Sg, trees, roads, props, ground, rail_solid)
+
+    # ---- street furniture: power lines, road signs, km posts, billboards, footbridges (furniture.py)
+    furn = FU.furnish_tile(tbox, ox, oz, B, Sg, trees, props, _G.get("cache"), _G.get("bbox"), PR.SPOTS)
+    stats["furn_tris"] = stats.get("furn_tris", 0) + furn["tris"]
+    for k, v in furn["n"].items():
+        stats.setdefault("furn", {})[k] = stats.setdefault("furn", {}).get(k, 0) + v
+    rail_solid += furn["solid"]
 
     # ---- buildings (each building belongs to the tile holding its centre)
     # Footprints for the game's building collisions (car and camera), in the road file. A building that
@@ -501,9 +439,29 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     rdir = out / "roads" / str(geo.ZOOM) / str(tx)
     rdir.mkdir(parents=True, exist_ok=True)
     (rdir / f"{ty}.json").write_text(json.dumps({"tile": [geo.ZOOM, tx, ty], "lines": traffic, "b": solid, "pl": places, "lp": PR.LAMPS, "rl": rails_out,
+                                                   "sg": furn["sg"], "bb": furn["bb"],
                                                    "nm": _name_labels(tbox, ox, oz, B, trees, roof_h)}, separators=(",", ":")))
     stats["bytes"] += size
     stats["tris"] += sum(sum(len(i) for i in p.idx) for p in parts)
+
+
+def _split_lines(traffic, cut_at):
+    """Road-file lines split at the given point indices (the pieces share the split point), so the game joins
+    the roads that meet there."""
+    out = []
+    for n, ln in enumerate(traffic):
+        ks = cut_at.get(n)
+        if not ks:
+            out.append(ln)
+            continue
+        bounds = [0] + ks + [len(ln["p"]) - 1]
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            piece = dict(ln)
+            piece["p"] = ln["p"][a:b + 1]
+            if "e" in ln:
+                piece["e"] = ln["e"][a:b + 1]
+            out.append(piece)
+    return out
 
 
 def _front(poly, ox, oz, Sg, trees):
@@ -595,15 +553,34 @@ def _deck_furniture(pts, heights, width, y, i, ox, oz, Sg, trees, props, piers):
     rail = RAIL_H * np.clip(heights / 0.5, 0, 1)            # barrier grows in where the ramp leaves the ground
     inner_all = M.ribbon(pts, width, y)[0]
     outer_all = M.ribbon(pts, width + 2 * RAIL_T, y)[0]
+    net = _G.get("net")
+    # Roads that join the deck at its own height (slip roads, a junction carried up on the ramp): no barrier
+    # across them (Hydra, 2026-12-17: "There's an exit blocked by a culvert").
+    joins = []
+    if net is not None:
+        wl = shapely.LineString(pts + [ox, oz])
+        for j in trees["roads"].query(wl.buffer(width + 20)):
+            if j != i and Sg["cls"][j] in S.DRIVABLE:
+                joins.append(j)
     for side in (0, 1):
         inner = inner_all[side::2].copy(); outer = outer_all[side::2].copy()
         inner[:, 1] = y + heights; outer[:, 1] = y + heights
+        r_side = rail.copy()
+        for j in joins:
+            wp = outer[:, ::2] + [ox, oz]
+            gj = Sg["geom"][j]
+            near = shapely.distance(gj, shapely.points(wp)) < float(Sg["width"][j]) / 2 - 0.2
+            if near.any():
+                hj = net.height_at_points(j, wp[near])
+                gap = np.zeros(len(wp), bool)
+                gap[np.nonzero(near)[0][np.abs(hj - heights[near]) < 1.5]] = True
+                r_side[gap] = 0.0
         out = (outer - inner)[:-1] + (outer - inner)[1:]
         m._col = BARRIER
-        _strip(m, inner, inner + np.outer(rail, up), -out)                  # road-facing face
-        _strip(m, inner + np.outer(rail, up), outer + np.outer(rail, up), np.tile(up, (len(out), 1)))   # top
+        _strip(m, inner, inner + np.outer(r_side, up), -out)                  # road-facing face
+        _strip(m, inner + np.outer(r_side, up), outer + np.outer(r_side, up), np.tile(up, (len(out), 1)))   # top
         low = outer.copy(); low[:, 1] -= np.minimum(heights, 0.8)
-        _strip(m, low, outer + np.outer(rail, up), out)                     # outside face, down over the fascia
+        _strip(m, low, outer + np.outer(r_side, up), out)                     # outside face, down over the fascia
     # pillars: one column + crossbeam every PIER_EVERY metres where the deck is high enough
     seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     cum = np.concatenate(([0.0], np.cumsum(seg)))
@@ -620,8 +597,9 @@ def _deck_furniture(pts, heights, width, y, i, ox, oz, Sg, trees, props, piers):
         d = (pts[k + 1] - pts[k]) / seg[k]
         world = shapely.Point(p[0] + ox, p[1] + oz)
         # never stand a pillar in a road that runs underneath
-        if any(j != i and not _elevated(j, Sg) and Sg["geom"][j].distance(world) < 5.0
-               for j in trees["roads"].query(world.buffer(6.0))):
+        if any(j != i and Sg["cls"][j] in S.DRIVABLE and Sg["geom"][j].distance(world) < float(Sg["width"][j]) / 2 + 1.5
+               and (net is None or net.height_at_points(j, np.array([[world.x, world.y]]))[0] < h - 2.0)
+               for j in trees["roads"].query(world.buffer(20.0))):
             continue
         under = y + h - 0.8                                   # deck underside
         yaw = math.atan2(d[1], d[0])
@@ -913,6 +891,224 @@ def _road_widths(cache, bbox, Sg):
     print(f"  road widths: {matched:,} of {n:,} segments from OpenStreetMap lanes/width", flush=True)
 
 
+# ---- extra roads: Microsoft Road Detections that OSM/Overture lacks (extra_roads.py, ms_missing_roads.parquet)
+MSR_W = 4.5        # m: a detected road has no width; two narrow lanes, like an unpaved town street
+MSR_SNAP = 1.0     # m: a detection end this close to a drivable road is joined onto that road
+MSR_BLD = 2.0      # m: where the centre line comes closer than this to a building footprint, the road is cut
+MSR_GAP = 0.5      # m: kept between a detection's edge and a mapped road's edge (else it is a duplicate)
+MSR_STUB = 40.0    # m: a piece left after cutting that is shorter than this is dropped (a stub against a wall)
+MSR_MIN = 15.0     # m: a detection trimmed back from a flyover ramp that is shorter than this is dropped
+MSR_STEP = 1.0     # m between the samples that decide where to cut
+
+
+def _raised_at(Sg, j, s):
+    """True where way j is on a bridge or a raised level at s metres along it."""
+    f = s / max(Sg["geom"][j].length, 1e-9)
+    if DK._rule_level(Sg["levels"][j], f) > 0:
+        return True
+    return any(lo - 1e-6 <= f <= hi + 1e-6 for lo, hi in Sg["bridge"][j])
+
+
+def _add_missing_roads(cache, bbox, Sg, B):
+    """Append the connected Microsoft road detections to the segments: class unclassified, unnamed, two-way,
+    one lane each way, Sg["src"] "msr". Ends within MSR_SNAP of a drivable road are put exactly on it and the
+    point is added to that road's line as a vertex, so the game's road graph (lines joined at shared points)
+    is connected there. Parts through buildings or running alongside a mapped road are cut out. Every choice
+    depends only on the map within a few metres, so tiles and CI blocks built apart agree."""
+    from . import extra_roads as XR
+    n0 = len(Sg["geom"])
+    Sg["src"] = np.array(["ovt"] * n0, dtype=object)
+    Sg["msr_att"] = {}
+    Sg["joins"] = {}     # segment -> {(x, y)}: interior points where a detection joins it
+    got = XR.load_missing(bbox if bbox is not None else (-180.0, -90.0, 180.0, 90.0), cache=cache, connected_only=True)
+    if not got:
+        return
+    got.sort(key=lambda r: int(str(r[1]).split("-")[-1]))
+    num = [str(r[1]).split("-")[-1] for r in got]
+    coords = [np.array(shapely.get_coordinates(shapely.transform(g, _proj)), dtype=float) for g, _ in got]
+    drv = np.array([k for k in range(n0) if Sg["cls"][k] in S.DRIVABLE], dtype=np.int64)
+    otree = STRtree(Sg["geom"][drv]) if len(drv) else None
+
+    # 1. Detection ends that meet (within 0.5 m) take one shared point: the one of the lowest id.
+    ends = [(k, e) for k in range(len(coords)) for e in (0, -1)]
+    ept = shapely.points(np.array([coords[k][e] for k, e in ends]))
+    a_, b_ = STRtree(ept).query(ept, predicate="dwithin", distance=0.5)
+    root = list(range(len(ends)))
+
+    def find(x):
+        while root[x] != x:
+            root[x] = root[root[x]]
+            x = root[x]
+        return x
+    for a, b in zip(a_, b_):
+        ra, rb = find(int(a)), find(int(b))
+        if ra != rb:
+            root[max(ra, rb)] = min(ra, rb)          # ends are listed in id order: the root is the lowest id
+    for q, (k, e) in enumerate(ends):
+        r = find(q)
+        if r != q:
+            coords[k][e] = coords[ends[r][0]][ends[r][1]]
+
+    # 2. Ends on a drivable road: exactly onto its line (a vertex within 5 cm, else a new vertex there).
+    attach = {}     # (k, e) -> (segment, station)
+    insert = {}     # segment -> {(x, y): station}
+    for k, e in ends:
+        p = coords[k][e]
+        if otree is None:
+            break
+        P = shapely.Point(p)
+        cand = [int(drv[c]) for c in otree.query(P, predicate="dwithin", distance=MSR_SNAP)]
+        if not cand:
+            continue
+        j = min(cand, key=lambda c: (round(Sg["geom"][c].distance(P), 6), str(Sg["id"][c])))
+        g = Sg["geom"][j]
+        s = g.project(P)
+        if _raised_at(Sg, j, s):
+            continue          # a ground road does not join a bridge or flyover: its stub is cut below
+        cj = np.asarray(g.coords)[:, :2]
+        dv = np.hypot(*(cj - p).T)
+        v = int(np.argmin(dv))
+        if dv[v] < 0.05:
+            q = cj[v]
+        else:
+            q = np.asarray(g.interpolate(s).coords[0][:2])
+            insert.setdefault(j, {})[(float(q[0]), float(q[1]))] = s
+        coords[k][e] = q
+        attach[(k, e)] = (j, s)
+
+    # 3. Cut where the road would run through a building or along (on top of) a mapped road.
+    btree = STRtree(B["geom"]) if len(B["geom"]) else None
+    pieces = []     # (geometry coords, id, [(end, segment)])
+    for k, c in enumerate(coords):
+        line = shapely.LineString(c)
+        L = line.length
+        if L < 0.5:
+            continue
+        st = np.append(np.arange(0.0, L, MSR_STEP), L)
+        P = shapely.line_interpolate_point(line, st)
+        bad_b = np.zeros(len(st), bool)
+        if btree is not None:
+            hit, _ = btree.query_nearest(P, max_distance=MSR_BLD, all_matches=False, return_distance=True)
+            bad_b[hit[0]] = True
+        zone = np.zeros(len(st), bool)
+        carr = np.zeros(len(st), bool)      # on a mapped carriageway (buildings there are trimmed for that road)
+        if otree is not None:
+            for c_ in otree.query(line, predicate="dwithin", distance=40.0):
+                j = int(drv[c_])
+                d = shapely.distance(P, Sg["geom"][j])
+                zone |= d < float(Sg["width"][j]) / 2 + MSR_W / 2 + MSR_GAP
+                near = d < float(Sg["width"][j]) / 2 + 0.3
+                if near.any():      # flat ends, as the building trim (_clear_of_carriageways) cuts them
+                    cw = Sg["geom"][j].buffer(float(Sg["width"][j]) / 2 + 0.3, cap_style="flat")
+                    carr[near] |= shapely.intersects(cw, P[near])
+        # The stub that joins a road crosses that road's edge: keep it, unless it runs through a building.
+        keep_stub = np.zeros(len(st), bool)
+        for e, idx in ((0, range(len(st))), (-1, range(len(st) - 1, -1, -1))):
+            if (k, e) in attach:
+                for q in idx:
+                    if not zone[q]:
+                        break
+                    keep_stub[q] = True
+        good = ~((bad_b & ~carr) | (zone & ~keep_stub))
+        if good.all():
+            att = [(0 if e == 0 else 1, attach[(k, e)][0]) for e in (0, -1) if (k, e) in attach]
+            pieces.append((c, f"msr-{num[k]}", att))
+            continue
+        cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(c, axis=0).T))])
+        q = 0
+        while q < len(st):
+            if not good[q]:
+                q += 1
+                continue
+            r = q
+            while r + 1 < len(st) and good[r + 1]:
+                r += 1
+            s0, s1 = st[q], st[r]
+            if s1 - s0 >= MSR_STUB:
+                inner = c[(cum > s0 + 1e-6) & (cum < s1 - 1e-6)]
+                a0 = c[0] if q == 0 else np.asarray(line.interpolate(s0).coords[0][:2])
+                a1 = c[-1] if r == len(st) - 1 else np.asarray(line.interpolate(s1).coords[0][:2])
+                pc = np.vstack([a0, inner, a1])
+                att = [(end, attach[(k, e)][0]) for end, e, ok in ((0, 0, q == 0), (1, -1, r == len(st) - 1))
+                       if ok and (k, e) in attach]
+                pieces.append((pc, f"msr-{num[k]}:{int(s0)}", att))
+            q = r + 1
+
+    # 4. The join points that are still used become vertices of the road they join. The game joins road lines
+    # only at their ends (RoadNetwork.NextFrom), so the road's line in the road file is split there
+    # (Sg["joins"], build_tile); the segment itself stays whole (ids, decks and furniture are unchanged).
+    used = set()
+    for pc, _, att in pieces:
+        for end, j in att:
+            p = pc[0] if end == 0 else pc[-1]
+            used.add((j, (float(p[0]), float(p[1]))))
+    for j, xy in used:
+        cj = np.asarray(Sg["geom"][j].coords)[:, :2]
+        if min(np.hypot(*(cj[[0, -1]] - xy).T)) > 0.01:
+            Sg["joins"].setdefault(j, set()).add(xy)
+    for j, pts in sorted(insert.items()):
+        add = sorted((s, xy) for xy, s in pts.items() if (j, xy) in used)
+        if not add:
+            continue
+        cj = np.asarray(Sg["geom"][j].coords)[:, :2]
+        cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(cj, axis=0).T))])
+        out, m = [], 0
+        for v in range(len(cj)):
+            while m < len(add) and add[m][0] < cum[v]:
+                out.append(add[m][1]); m += 1
+            out.append((float(cj[v][0]), float(cj[v][1])))
+        out += [xy for _, xy in add[m:]]
+        Sg["geom"][j] = shapely.LineString(out)
+
+    # 5. Append.
+    n = len(pieces)
+    if not n:
+        return
+    Sg["geom"] = np.concatenate([Sg["geom"], np.array([shapely.LineString(pc) for pc, _, _ in pieces], dtype=object)])
+    Sg["id"] = np.concatenate([Sg["id"], np.array([i for _, i, _ in pieces], dtype=object)])
+    Sg["cls"] = np.concatenate([Sg["cls"], np.array(["unclassified"] * n, dtype=object)])
+    Sg["oneway"] = np.concatenate([Sg["oneway"], np.zeros(n, dtype=Sg["oneway"].dtype)])
+    Sg["surface"] = np.concatenate([Sg["surface"], np.array([None] * n, dtype=object)])
+    Sg["link"] = np.concatenate([Sg["link"], np.zeros(n, dtype=bool)])
+    Sg["name"] = np.concatenate([Sg["name"], np.array([None] * n, dtype=object)])
+    Sg["width"] = np.concatenate([Sg["width"], np.full(n, MSR_W)])
+    Sg["lanes"] = np.concatenate([Sg["lanes"], np.ones(n, dtype=Sg["lanes"].dtype)])
+    Sg["src"] = np.concatenate([Sg["src"], np.array(["msr"] * n, dtype=object)])
+    Sg["levels"] = list(Sg["levels"]) + [None] * n
+    Sg["bridge"] = list(Sg["bridge"]) + [[] for _ in range(n)]
+    Sg["conn"] = list(Sg["conn"]) + [[] for _ in range(n)]
+    for q, (_, _, att) in enumerate(pieces):
+        if att:
+            Sg["msr_att"][n0 + q] = att
+    km = sum(Sg["geom"][n0 + q].length for q in range(n)) / 1000
+    print(f"  extra roads: {n:,} Microsoft road detections ({km:,.1f} km), {len(used):,} joined to mapped roads", flush=True)
+
+
+def _msr_off_decks(Sg, net):
+    """A detection joined to a way that the deck network lifts there (a flyover ramp) ends short of it on the
+    ground instead. Returns True when a line changed (rebuild the road tree)."""
+    changed = 0
+    for i, att in sorted(Sg.get("msr_att", {}).items()):
+        for end, j in att:
+            if not net.has_deck(j):
+                continue
+            g = Sg["geom"][i]
+            xy = g.coords[0] if end == 0 else g.coords[-1]
+            p = shapely.Point(xy)
+            if float(net.height(j, Sg["geom"][j].project(p))) <= 0.2:
+                continue
+            Sg.get("joins", {}).get(j, set()).discard((float(xy[0]), float(xy[1])))
+            cut = float(Sg["width"][j]) / 2 + MSR_W / 2 + MSR_GAP
+            if g.length - cut < MSR_MIN:
+                Sg["cls"][i] = "msr_dropped"      # not drivable: nothing draws or routes it
+            else:
+                Sg["geom"][i] = shapely.ops.substring(g, cut, g.length) if end == 0 else shapely.ops.substring(g, 0, g.length - cut)
+            changed += 1
+    if changed:
+        print(f"  extra roads: {changed} kept off flyover ramps", flush=True)
+    return changed > 0
+
+
 def _road_keep_out(poly, ox, oz, Sg, trees):
     """Carriageways plus sidewalks near a named building, in tile-local metres: extras drawn around the
     building (a school's boundary wall, gate pillars, flagpole) must stay off them (Hydra, 2026-12-16:
@@ -1146,9 +1342,16 @@ def _init(cache, bbox=None):
     B, Sg, W = load(Path(cache), bbox)
     cent = shapely.centroid(B["geom"])
     _PLACES.clear()
+    FU.reset()
     _G.update(B=B, Sg=Sg, W=W, cache=cache, bbox=bbox, trees={"buildings": STRtree(cent), "roads": STRtree(Sg["geom"]),
                                                    "water": STRtree(W["geom"]),
                                                    "rail": STRtree(Sg["rail"]["geom"])})
+    # Deck heights for the whole loaded network, once (decks.py): every tile of the load reads the same answer.
+    _G["net"] = DK.Net(Sg, _G["trees"]["roads"])
+    if _msr_off_decks(Sg, _G["net"]):
+        _G["trees"]["roads"] = STRtree(Sg["geom"])
+    Sg["decked"] = {i for i in _G["net"].H if _G["net"].has_deck(i)}
+    print(f"  decks: {_G['net'].summary()}", flush=True)
 
 
 def _work(args):
@@ -1226,16 +1429,23 @@ def main(argv=None):
             res = list(ex.map(_work, [(c, str(out)) for c in chunks]))
     for done, st in res:
         built += done
-        for k in total:
+        for k in ("buildings", "bad", "road_m", "bytes", "tris"):
             total[k] += st[k]
         total["on_road"] = total.get("on_road", 0) + st.get("on_road", 0)
         total["trimmed"] = total.get("trimmed", 0) + st.get("trimmed", 0)
+        total["furn_tris"] = total.get("furn_tris", 0) + st.get("furn_tris", 0)
+        for k, v in st.get("furn", {}).items():
+            total.setdefault("furn", {})[k] = total.setdefault("furn", {}).get(k, 0) + v
     (out / "index").mkdir(exist_ok=True)
-    (out / "index" / f"{name}.json").write_text(json.dumps(
-        {"name": name, "zoom": geo.ZOOM, "bbox": bbox, "tiles": sorted(built)}, separators=(",", ":")))
+    meta = {"name": name, "zoom": geo.ZOOM, "bbox": bbox, "tiles": sorted(built)}
+    from . import extra_roads as XR
+    if (Path(cache) / XR.FILE).exists():
+        meta["credits"] = [XR.ATTRIBUTION]      # map credits beyond OSM/Overture used by this build
+    (out / "index" / f"{name}.json").write_text(json.dumps(meta, separators=(",", ":")))
     print(f"built {len(built)} tiles in {time.time()-t0:.0f}s: {total['buildings']:,} buildings "
           f"({total['bad']} skipped), {total['road_m']/1000:.0f} km of road, {total['tris']:,} triangles, "
-          f"{total['bytes']/1e6:.1f} MB; {total.get('on_road', 0):,} footprints on roads left out, {total.get('trimmed', 0):,} trimmed to the road edge")
+          f"{total['bytes']/1e6:.1f} MB; {total.get('on_road', 0):,} footprints on roads left out, {total.get('trimmed', 0):,} trimmed to the road edge; "
+          f"{total.get('furn_tris', 0):,} triangles of street furniture {dict(sorted(total.get('furn', {}).items()))}")
 
 
 if __name__ == "__main__":

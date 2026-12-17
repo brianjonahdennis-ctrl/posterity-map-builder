@@ -173,6 +173,7 @@ def _place(name, x, z, yaw, part):
     p = pos.copy()
     p[:, 0], p[:, 2] = pos[:, 0] * c - pos[:, 2] * s + x, pos[:, 0] * s + pos[:, 2] * c + z
     part.add(p, idx, col)
+    SPOTS.append([x, z, 0.9])
 
 
 BANNER = (0.10, 0.11, 0.14)
@@ -182,6 +183,9 @@ BANNER_MARK = (0.96, 0.71, 0.0)   # Posterity gold
 # Lamp heads placed in the tile being built, tile-local [x, z, height]: written to the road file as "lp" so the
 # game can switch them on at night (Hydra, 2026-12-17: "night time where the streetlights come on").
 LAMPS = []
+# Spots taken by lamps and trees in the tile being built, tile-local [x, z, radius]: furniture.py keeps its
+# signs, boards and poles off them.
+SPOTS = []
 
 
 def _street_light(x, z, dx, dz, part, banner=False):
@@ -203,6 +207,7 @@ def _street_light(x, z, dx, dz, part, banner=False):
     w, r, b = M.box(x + dx * 1.75, z + dz * 1.75, 0.6, 0.25, 0.14, y=7.7, yaw=yaw)
     part.add(*w, POLE); part.add(*r, POLE); part.add(*b, LAMP)
     LAMPS.append([round(x + dx * 1.75, 1), round(z + dz * 1.75, 1), 7.6])
+    SPOTS.append([x, z, 0.6])
 
 
 def _clear(pt: Point, B, Sg, trees, own: int) -> bool:

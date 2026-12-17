@@ -74,6 +74,8 @@ def fetch_all():
     fetch.fetch(BOX, "nigeria", themes=["buildings", "segments", "water"], out_root=DATA)
     fetch.fetch_road_names(BOX, "nigeria", out_root=DATA)
     fetch.fetch_rail(BOX, CACHE.name, CACHE.parent)
+    for get in OPTIONAL.values():
+        get()
     lanes = CACHE / "osm_lanes.parquet"
     if not lanes.exists() and os.environ.get("R2_ENDPOINT"):
         # Road lanes/widths from OpenStreetMap (osm_lanes.mjs + osm_lanes_parquet in build.py), put in R2 once.
@@ -189,6 +191,29 @@ SHARED = ["bbox.json", "border.parquet", "osm_lanes.parquet", "places.parquet", 
           "segment_names.parquet", "segments.parquet", "water.parquet"]
 
 
+# Street furniture data (furniture.py), small: taken from the R2 cache when it holds them, else fetched straight
+# from Overture's public bucket (anonymous S3, same release) on each runner. The build skips what is missing.
+def _fetch_power():
+    from drive3d import fetch
+    fetch.fetch_power(BOX, CACHE.name, CACHE.parent)
+
+
+def _fetch_divisions():
+    from drive3d import fetch
+    fetch.fetch_divisions(BOX, CACHE.name, CACHE.parent)
+
+
+def _missing_roads():
+    # Microsoft Road Detections conflated against Overture (drive3d/extra_roads.py), made offline on the Mac and
+    # put in R2 by hand as nigeria/v1/cache/ms_missing_roads.parquet: it cannot be fetched on a runner.
+    if not (CACHE / "ms_missing_roads.parquet").exists():
+        print("  ms_missing_roads.parquet: not in the R2 cache; building without the extra roads", flush=True)
+
+
+OPTIONAL = {"power.parquet": _fetch_power, "divisions.parquet": _fetch_divisions,
+            "ms_missing_roads.parquet": _missing_roads}
+
+
 def _manifest():
     return json.loads(_s3().get_object(Bucket=BUCKET, Key=R2_CACHE + "manifest.json")["Body"].read())["files"]
 
@@ -210,6 +235,20 @@ def shared_data():
     files = _manifest()
     for rel in SHARED:
         _get(rel, files.get(rel))
+    for rel, get in OPTIONAL.items():
+        try:
+            if rel not in files:
+                # uploaded after the last cache_sync.py manifest: use it when the object is there
+                try:
+                    files[rel] = _s3().head_object(Bucket=BUCKET, Key=R2_CACHE + rel)["ContentLength"]
+                except Exception:
+                    pass
+            if rel in files:
+                _get(rel, files[rel])
+            else:
+                get()
+        except Exception as e:   # furniture data is optional: build without it rather than not at all
+            print(f"  {rel}: not available ({e!r:.200}); building without it", flush=True)
     stub = CACHE / "buildings.parquet"
     if not stub.exists():
         first = next(r for r in files if r.startswith("buildings_by_block/") and r.endswith(".parquet"))
@@ -314,7 +353,7 @@ def put(key, path=None, body=None, ctype="application/octet-stream"):
 
 # Done markers. "state2" since 2026-12-16 (overpass railings and pillars, railway tracks): blocks with
 # only an old "state" marker are built again so the whole country has them.
-STATE = "state6"   # state6: flyover ramps climb along their approaches; level over the whole road below (2026-12-17)
+STATE = "state7"   # state7: network-wide flyover ramps (decks.py), street furniture, Microsoft missing roads (2026-12-17)
 
 
 def done_blocks():
