@@ -236,7 +236,9 @@ def deck_crossings(i, full, spans, Sg, trees):
                     continue
                 c = full.project(pt)
                 # A road that meets the deck at its end is a junction, not a road passing underneath.
-                if c - lo < 20.0 or hi - c < 20.0 or pt.distance(Sg["geom"][j].boundary) < 3.0:
+                # A road that ends on the deck is a junction, not a road passing underneath. A road that carries on
+                # past the deck is a crossing, even near the deck's ends (QC 2026-12-17: Sagamu interchange 3.8 m).
+                if pt.distance(Sg["geom"][j].boundary) < 3.0:
                     continue
                 out.append((c, lo, hi, CLEARANCE + 6.0 * under))
     return out
