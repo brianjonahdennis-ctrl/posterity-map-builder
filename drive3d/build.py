@@ -349,6 +349,8 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
         colour = S.LATERITE if (unpaved or cls == "track") else (S.ASPHALT if S.RANK.get(cls, 0) >= 4 else S.ASPHALT_WORN)
         if not unpaved and cls in PR.FURNISHED and not Sg["link"][i]:
             PR.furnish(i, Sg["geom"][i], width, bool(ow), ox, oz, tbox, B, Sg, trees, props, walks)
+        elif not unpaved and cls in PR.LIT_ONLY and not Sg["link"][i] and i not in Sg.get("decked", ()) and not ("src" in Sg and Sg["src"][i] == "msr"):
+            PR.light_street(i, Sg["geom"][i], width, ox, oz, tbox, B, Sg, trees, props)
         full = Sg["geom"][i]
         # Every raised road gets its deck (Hydra, 2026-12-16: "several bridges and interchanges are missing from
         # the game map ... the entire nigeria"). Heights come from the whole network (decks.py): a way with no

@@ -225,6 +225,31 @@ def _clear(pt: Point, B, Sg, trees, own: int) -> bool:
     return True
 
 
+LIT_ONLY = ("residential", "unclassified", "living_street")
+
+
+def light_street(i, line_world: LineString, width: float, ox: float, oz: float, tbox, B, Sg, trees, props):
+    """Smaller paved streets: street lights only, one about every 60 m, alternating sides (Hydra, 2026-12-17:
+    "add street lamps to smaller roads"). No sidewalks or trees here, so tiles stay light for 4 GB phones."""
+    seg = line_world.intersection(tbox)
+    for ln in getattr(seg, "geoms", [seg]):
+        if ln.geom_type != "LineString" or ln.length < 25:
+            continue
+        d, k = 12.0, 0
+        while d < ln.length - 5:
+            p0, p1 = ln.interpolate(d - 1), ln.interpolate(d + 1)
+            tx, tz = p1.x - p0.x, p1.y - p0.y
+            n = math.hypot(tx, tz) or 1
+            tx, tz = tx / n, tz / n
+            sd = -1 if (k + stable_hash(f"{round(p0.x)},{round(p0.y)}")) % 2 else 1
+            nx, nz = tz * -sd, -tx * -sd
+            off = width / 2 + 1.6
+            pt = Point(p0.x + nx * off, p0.y + nz * off)
+            if tbox.contains(pt) and _clear(pt, B, Sg, trees, i):
+                _street_light(pt.x - ox, pt.y - oz, -nx, -nz, props)
+            d += 60.0; k += 1
+
+
 def furnish(i, line_world: LineString, width: float, oneway: bool, ox: float, oz: float, tbox,
             B, Sg, trees, props, walks):
     """Sidewalks (into `walks`) and palms, bushes and street lights (into `props`) for road i."""
