@@ -24,7 +24,7 @@ from shapely import STRtree
 from shapely.geometry import box as sbox
 
 from . import archetypes as A
-from . import decks as DK, furniture as FU, geo, grid3 as G3, meshes as M, props as PR, style as S
+from . import decks as DK, furniture as FU, geo, ghsl as GH, grid3 as G3, meshes as M, props as PR, style as S
 from .glb import Part, write_glb, vertex_normals
 
 HERE = Path(__file__).resolve().parent.parent
@@ -1576,7 +1576,8 @@ def _building(poly, B, i, ox, oz, walls, roofs, Sg, trees, props=None):
     if area < 6:
         return None
     bid = B["id"][i]
-    h = S.building_height(bid, B["cls"][i], B["height"][i], B["floors"][i], area)
+    c = poly.centroid
+    h = S.building_height(bid, B["cls"][i], B["height"][i], B["floors"][i], area, GH.cell(*geo.unproject(c.x, c.y)))
     tall = h > 14
     wall_c = S.pick(S.GLASS, bid) if tall and (geo.stable_hash(bid) % 3 == 0) else S.pick(S.WALLS, bid)
     kind = B["kind"][i] if "kind" in B else None
@@ -1629,6 +1630,7 @@ _G = {}
 
 
 def _init(cache, bbox=None):
+    GH.load(cache)      # GHSL building heights and settlement types (Hydra, 2026-12-17), when in the cache
     B, Sg, W = load(Path(cache), bbox)
     cent = shapely.centroid(B["geom"])
     _PLACES.clear()
@@ -1738,6 +1740,8 @@ def main(argv=None):
         credits.append(XR.ATTRIBUTION)
     if (Path(cache) / G3.FILE).exists():
         credits.append(G3.ATTRIBUTION)
+    if (Path(cache) / GH.FILE).exists():
+        credits.append(GH.ATTRIBUTION)
     if credits:
         meta["credits"] = credits
     (out / "index" / f"{name}.json").write_text(json.dumps(meta, separators=(",", ":")))

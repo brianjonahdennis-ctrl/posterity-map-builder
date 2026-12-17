@@ -51,14 +51,33 @@ def pick(palette, key: str, salt: int = 0):
     return palette[(stable_hash(key) + salt) % len(palette)]
 
 
-def building_height(bid: str, cls, height, floors, area: float) -> float:
-    """Real height when OSM/Overture has it, else a guess from the footprint (most Nigerian buildings
-    in OSM have no height). Bungalows dominate; big footprints become 2 to 4 storeys."""
+def building_height(bid: str, cls, height, floors, area: float, ghsl=None) -> float:
+    """Real height when OSM/Overture has it; else from GHSL's measured average height of the ~90 m cell
+    (ghsl = (cell m, highest neighbour m, settlement class), drive3d/ghsl.py); else a guess from the footprint
+    (most Nigerian buildings in OSM have no height). Bungalows dominate; big footprints become 2 to 4 storeys."""
     if height and height > 1:
         return float(min(height, 250))
     if floors and floors > 0:
         return float(min(floors, 60)) * 3.2 + 0.6
     j = (stable_hash(bid) % 1000) / 1000.0
+    if ghsl is not None and ghsl[0] > 0:
+        here, near, settle = ghsl
+        g = here
+        # The cell's average is shared out by size: a big footprint stands above it, a kiosk below it.
+        size = min(max((area / 300.0) ** 0.3, 0.6), 2.0)
+        h = g * size * (0.8 + 0.4 * j)
+        # Towers: big footprints in dense districts with a cell averaging 22 m or more nearby (Marina, Victoria Island,
+        # Ikoyi, Abuja's central district) rise well above the cell average, as real towers do.
+        if settle >= 22 and near >= 22 and area >= 600:
+            h = max(h, near * (1.3 + 1.2 * j))
+        # Small plots stay at most 3 storeys even in a tall cell, so towers stand out from the old low
+        # buildings between them (as on Lagos Island).
+        if area < 200:
+            h = min(h, 10.2)
+        # Villages and scattered rural houses stay low unless the footprint is a big hall.
+        if settle <= 13 and area < 1000:
+            h = min(h, 7.0)
+        return float(min(max(h, 2.6), 200.0))
     if area < 25:
         return 2.6 + j * 0.6          # boys' quarters, kiosks
     if area < 220:

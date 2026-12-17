@@ -23,4 +23,8 @@ limited to the `posterity-world` bucket, Object Read & Write).
   government, factories, substations) and filling station locations: GRID3 Nigeria; CIESIN, Columbia
   University (CC BY 4.0, https://grid3.org; point layers only, `drive3d/grid3.py`, credited in each build's index).
   Filling stations are shown with invented brands, never a real company's name or colours.
+- Building heights and settlement types: GHSL (Global Human Settlement Layer), European Commission, Joint
+  Research Centre (CC BY 4.0, https://ghsl.jrc.ec.europa.eu): GHS-BUILT-H R2023A average net building height
+  and GHS-SMOD R2023A 2020 settlement model (`drive3d/ghsl.py`). Used only where the building has no mapped
+  height or floor count.
 - Trees and bushes: Kenney Nature Kit, CC0 (`assets/kenney-nature-kit/License.txt`).

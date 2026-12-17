@@ -217,8 +217,15 @@ def _grid3():
         print("  grid3.parquet: not in the R2 cache; building without GRID3 places", flush=True)
 
 
+def _ghsl():
+    # GHSL building heights and settlement types (drive3d/ghsl.py), made offline on the Mac with
+    # `python -m drive3d.ghsl` and put in R2 by hand as nigeria/v1/cache/ghsl_nigeria.npz.
+    if not (CACHE / "ghsl_nigeria.npz").exists():
+        print("  ghsl_nigeria.npz: not in the R2 cache; building with guessed heights", flush=True)
+
+
 OPTIONAL = {"power.parquet": _fetch_power, "divisions.parquet": _fetch_divisions,
-            "ms_missing_roads.parquet": _missing_roads, "grid3.parquet": _grid3}
+            "ms_missing_roads.parquet": _missing_roads, "grid3.parquet": _grid3, "ghsl_nigeria.npz": _ghsl}
 
 
 def _manifest():
@@ -360,7 +367,7 @@ def put(key, path=None, body=None, ctype="application/octet-stream"):
 
 # Done markers. "state2" since 2026-12-16 (overpass railings and pillars, railway tracks): blocks with
 # only an old "state" marker are built again so the whole country has them.
-STATE = "state8"   # state8: median kerb cuts, GRID3 places and filling stations, compound walls off roads, street lamps on smaller streets (2026-12-17)
+STATE = "state9"   # state9: GHSL building heights and settlement types (2026-12-17); state8: kerb cuts, GRID3, compound walls, lamps on smaller streets
 
 
 def done_blocks():
