@@ -1,0 +1,77 @@
+name: Build Nigeria map
+
+# Builds the whole-Nigeria 3D map in blocks on GitHub's free runners (public repository) and uploads
+# each finished block to Cloudflare R2 (bucket posterity-world). Resumable: blocks already marked done
+# in R2 are skipped, so every run continues where the last one stopped.
+#
+# Needs three repository secrets: R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Machines in parallel (each builds every n-th block)"
+        default: "20"
+      workers:
+        description: "Blocks built at once per machine (4 CPUs, 16 GB each)"
+        default: "4"
+      only:
+        description: "Optional: one block as x10,y10 (a test run)"
+        default: ""
+  schedule:
+    - cron: "15 */6 * * *"   # keep going every 6 hours until every block is done
+
+concurrency:
+  group: build-nigeria
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.s.outputs.shards }}
+    steps:
+      - id: s
+        run: |
+          n="${{ github.event.inputs.shards || '20' }}"
+          if [ -n "${{ github.event.inputs.only }}" ]; then n=1; fi
+          echo "shards=$(python3 -c "import json; print(json.dumps(list(range($n))))")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      WORLD_VERSION: v2
+      CACHE_FROM_R2: "1"
+      NIGERIA_DATA: ${{ github.workspace }}/data
+      SHARDS: ${{ github.event.inputs.only && '1' || github.event.inputs.shards || '20' }}
+      SHARD: ${{ matrix.shard }}
+      DEADLINE_MIN: "200"      # start no new block after 200 min; the slowest block takes under 3 hours
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Check the secrets are set
+        run: |
+          for v in R2_ENDPOINT R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            [ -n "$(printenv $v)" ] || { echo "::error::Repository secret $v is not set"; exit 1; }
+          done
+      - name: Build blocks
+        run: |
+          if [ -n "${{ github.event.inputs.only }}" ]; then
+            python nigeria.py --only "${{ github.event.inputs.only }}" --workers 1
+          else
+            python nigeria.py --all --workers "${{ github.event.inputs.workers || '4' }}"
+          fi
