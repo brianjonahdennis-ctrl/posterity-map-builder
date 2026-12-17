@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -259,6 +260,12 @@ def build_block(job):
                     data = gzip.compress(data, 9)
                 idx[kind][f"{tx}/{ty}"] = [fo.tell(), len(data)]
                 fo.write(data)
+    # The archive gets its own name from its content, and the index names it: a rebuild never overwrites bytes a
+    # phone is reading, and a phone holding an old index keeps reading the old archive it describes (2026-12-17:
+    # tiles failed while the nationwide rebuild replaced <y>.bin under a cached index).
+    digest = hashlib.sha1(archive.read_bytes()).hexdigest()[:12]
+    # Digits only: the live server (posterity-live, src/world.ts) serves nigeria/vN/10/<x>/<digits>.bin names only.
+    idx["bin"] = f"{y10}{int(digest, 16) % 10 ** 12:012d}.bin"
     (out / "block.idx.json").write_text(json.dumps(idx, separators=(",", ":")))
     for d in ("tiles", "roads"):
         shutil.rmtree(out / d, ignore_errors=True)
@@ -329,7 +336,9 @@ def finish(res, upload):
     x10, y10 = res["block"]
     if not res["empty"] and upload:
         d = WORK / f"{x10}_{y10}"
-        put(f"{PREFIX}/10/{x10}/{y10}.bin", d / "block.bin")
+        name = json.loads((d / "block.idx.json").read_text())["bin"]
+        put(f"{PREFIX}/10/{x10}/{name}", d / "block.bin")                 # new, immutable: before the index
+        put(f"{PREFIX}/10/{x10}/{y10}.bin", d / "block.bin")              # old app builds still read this name
         put(f"{PREFIX}/10/{x10}/{y10}.idx.json", d / "block.idx.json", ctype="application/json")
         shutil.rmtree(d, ignore_errors=True)
         res["uploaded"] = True
