@@ -206,6 +206,8 @@ def deck_spans(line, rules):
     return result
 
 
+FLAT = 16.0        # level deck either side of a crossed road's centre line: a dual carriageway and its shoulders
+RAMP_GRADE = 0.07  # approach ramps (smoothstep peaks at 1.5x this)
 CLEARANCE = 5.8   # deck surface above the road it crosses: ~4.8 m free under the 0.8 m fascia
 
 
@@ -244,7 +246,7 @@ def deck_crossings(i, full, spans, Sg, trees):
     return out
 
 
-def deck_profile(stations, spans, crossings=()):
+def deck_profile(stations, spans, crossings=(), length=None):
     # Approximate a 6 m rise. Keep the ramps inside the tagged interval so
     # ground-level junctions outside that interval retain their original level.
     # A 3-tuple (start, end, ramp) is a short overpass: flat on [start, end], ramps of `ramp` m outside it.
@@ -261,12 +263,16 @@ def deck_profile(stations, spans, crossings=()):
         t = np.clip(np.minimum(stations-start,end-stations)/min(86. * lvl,.42*(end-start)),0,1)
         height = np.maximum(height, min(6. * lvl,(end-start)*.032)*t*t*(3-2*t))
     # Full clearance over every road the deck crosses, ramping down to the deck's ends, as steep as needed.
+    # Level over the whole width of the road below (FLAT either side of its centre line), then a ramp no
+    # steeper than RAMP_GRADE. The bridge-tagged part of a flyover is often only its span: the approach
+    # embankments are the same way at ground level, so the ramp climbs along them, up to the way's own ends
+    # (Hydra, 2026-12-17: G.U. Ake flyover, the ramp stood 3 m over the far carriageway of the PH-Aba road).
+    L = float(length if length is not None else (stations.max() if len(stations) else 0.0))
     for c, lo, hi, need in crossings:
-        run = np.where(stations < c, c - lo, hi - c)
-        # level for 12 m either side of the road below, then a smooth ramp to the deck's end
-        t = np.clip(1 - (np.abs(stations - c) - 12.0) / np.maximum(run - 12.0, 1.0), 0, 1)
-        inside = (stations >= lo) & (stations <= hi)
-        height = np.maximum(height, np.where(inside, need * t * t * (3 - 2 * t), 0.0))
+        want = FLAT + need / RAMP_GRADE
+        run = np.where(stations < c, max(c - lo, min(want, c)), max(hi - c, min(want, L - c)))
+        t = np.clip(1 - (np.abs(stations - c) - FLAT) / np.maximum(run - FLAT, 1.0), 0, 1)
+        height = np.maximum(height, need * t * t * (3 - 2 * t))
     return height
 
 
@@ -408,7 +414,7 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
                 cross = deck_crossings(i, full, spans, Sg, trees)
                 def lift(xz):
                     points = shapely.points(xz + [ox,oz])
-                    return deck_profile(shapely.line_locate_point(full, points), spans, cross)
+                    return deck_profile(shapely.line_locate_point(full, points), spans, cross, full.length)
                 heights = lift(pts)
                 if heights.max() < .01:
                     continue

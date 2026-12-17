@@ -314,7 +314,7 @@ def put(key, path=None, body=None, ctype="application/octet-stream"):
 
 # Done markers. "state2" since 2026-12-16 (overpass railings and pillars, railway tracks): blocks with
 # only an old "state" marker are built again so the whole country has them.
-STATE = "state5"   # state5: every through-road under a deck gets 5.8 m clearance, even near the deck ends (2026-12-17 QC)
+STATE = "state6"   # state6: flyover ramps climb along their approaches; level over the whole road below (2026-12-17)
 
 
 def done_blocks():
