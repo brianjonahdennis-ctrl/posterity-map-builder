@@ -211,7 +211,7 @@ def shared_data():
         _get(rel, files.get(rel))
     stub = CACHE / "buildings.parquet"
     if not stub.exists():
-        first = next(r for r in files if r.startswith("buildings_by_block/"))
+        first = next(r for r in files if r.startswith("buildings_by_block/") and r.endswith(".parquet"))
         _get(first, files[first])
         pq.write_table(pq.read_schema(CACHE / first).empty_table(), stub)
     (CACHE / "buildings_by_block").mkdir(exist_ok=True)
