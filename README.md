@@ -19,4 +19,8 @@ limited to the `posterity-world` bucket, Object Read & Write).
   from Google Open Buildings (CC BY 4.0 / ODbL) and Microsoft Building Footprints (ODbL).
 - Extra roads that OpenStreetMap lacks: Microsoft Road Detections (ODbL)
   (https://github.com/microsoft/RoadDetections; `drive3d/extra_roads.py`, credited in each build's index).
+- Settlement names, named facilities (health, schools, churches, mosques, markets, police, fire, post,
+  government, factories, substations) and filling station locations: GRID3 Nigeria; CIESIN, Columbia
+  University (CC BY 4.0, https://grid3.org; point layers only, `drive3d/grid3.py`, credited in each build's index).
+  Filling stations are shown with invented brands, never a real company's name or colours.
 - Trees and bushes: Kenney Nature Kit, CC0 (`assets/kenney-nature-kit/License.txt`).

@@ -24,7 +24,7 @@ from shapely import STRtree
 from shapely.geometry import box as sbox
 
 from . import archetypes as A
-from . import decks as DK, furniture as FU, geo, meshes as M, props as PR, style as S
+from . import decks as DK, furniture as FU, geo, grid3 as G3, meshes as M, props as PR, style as S
 from .glb import Part, write_glb, vertex_normals
 
 HERE = Path(__file__).resolve().parent.parent
@@ -69,6 +69,7 @@ def _attach_places(cache: Path, bbox, buildings):
     n = len(buildings["geom"])
     buildings["kind"] = np.array([None] * n, dtype=object)
     buildings["pname"] = np.array([None] * n, dtype=object)
+    buildings["ov"] = None     # every Overture place of the load (points, names), for grid3 de-duplication
     path = cache / "places.parquet"
     if not path.exists() or n == 0:
         return
@@ -76,6 +77,8 @@ def _attach_places(cache: Path, bbox, buildings):
     if t.num_rows == 0:
         return
     names, cats = t.column("name").to_pylist(), t.column("category").to_pylist()
+    buildings["ov"] = (shapely.transform(shapely.from_wkb(t.column("geometry").to_numpy(zero_copy_only=False)), _proj),
+                       names)
     kinds = [A.classify(nm, c) for nm, c in zip(names, cats)]
     keep = [i for i, k in enumerate(kinds) if k]
     if not keep:
@@ -95,7 +98,69 @@ def _attach_places(cache: Path, bbox, buildings):
         if buildings["kind"][bi] is None:
             k = keep[pi]
             buildings["kind"][bi] = kinds[k]
-            buildings["pname"][bi] = names[k]
+            # Filling stations carry an invented brand, never the real company's name (grid3.brand).
+            buildings["pname"][bi] = G3.brand(buildings["id"][bi])[0] if kinds[k] == "fuel" else names[k]
+
+
+def _attach_grid3(cache: Path, bbox, buildings):
+    """GRID3 facilities (grid3.parquet, grid3.py): a point on a building Overture left plain gives it the kind and
+    name (drawn as that kind, labelled over its roof); a point that is the same place as an Overture place (similar
+    name within 120 m, or a filling station within 80 m of a fuel building) adds nothing. The rest stay free
+    points: a name label where they stand, and a whole forecourt for a filling station (build_tile).
+    Sets buildings["g3"]: dict of arrays pts, kind, name, sub, id, bld (building index or -1), dup (bool)."""
+    buildings["g3"] = None
+    t = G3.read(cache, bbox, G3.FACILITY_KINDS)
+    if t is None or t.num_rows == 0:
+        return
+    kind = np.array(t.column("kind").to_pylist(), dtype=object)
+    name = np.array(t.column("name").to_pylist(), dtype=object)
+    gid = np.array(t.column("id").to_pylist(), dtype=object)
+    sub = np.array(t.column("sub").to_pylist(), dtype=object)
+    lon, lat = t.column("lon").to_numpy(), t.column("lat").to_numpy()
+    pts = shapely.points(_proj(np.column_stack([lon, lat])))
+    m = len(pts)
+    bld = np.full(m, -1, dtype=np.int64)
+    dup = np.zeros(m, dtype=bool)
+    nb = len(buildings["geom"])
+    for k in range(m):
+        if kind[k] == "fuel":
+            name[k] = G3.brand(gid[k])[0]
+    # Same place as an Overture place: similar name within 120 m.
+    ov = buildings.get("ov")
+    if ov is not None and len(ov[0]):
+        otree = STRtree(ov[0])
+        hp, ho = otree.query(pts, predicate="dwithin", distance=120.0)
+        for k, o in zip(hp, ho):
+            if not dup[k] and kind[k] != "fuel" and name[k] and G3.similar(name[k], ov[1][o]):
+                dup[k] = True
+    if nb:
+        tree = STRtree(buildings["geom"])
+        # Stable order (priority of kind, then GRID3 id): two points wanting one building resolve the same way in
+        # every chunk of a country build.
+        order = sorted(range(m), key=lambda k: (G3.PRIORITY.get(kind[k], 99), gid[k] or "", float(lon[k]), float(lat[k])))
+        within = {}
+        for k, b in zip(*tree.query(pts, predicate="within")):
+            within.setdefault(int(k), int(b))
+        for k in order:
+            if dup[k]:
+                continue
+            if kind[k] == "fuel":
+                near = tree.query(pts[k], predicate="dwithin", distance=80.0)
+                if any(buildings["kind"][b] == "fuel" for b in near):
+                    dup[k] = True        # already a filling station there (Overture)
+                    continue
+            b = within.get(k)
+            if b is None:
+                hit = tree.query_nearest(pts[k], max_distance=A.MATCH_M, all_matches=False)
+                b = int(hit[0]) if len(hit) else None
+            if b is None or buildings["kind"][b] is not None:
+                continue
+            if kind[k] == "fuel" and buildings["geom"][b].area > 400.0:
+                continue     # a filling station's kiosk is small: a big hall beside the point is something else
+            buildings["kind"][b] = kind[k]
+            buildings["pname"][b] = name[k]
+            bld[k] = b
+    buildings["g3"] = {"pts": pts, "kind": kind, "name": name, "sub": sub, "id": gid, "bld": bld, "dup": dup}
 
 
 def load(cache: Path, bbox=None):
@@ -149,6 +214,7 @@ def load(cache: Path, bbox=None):
     _road_widths(cache, bbox, segments)
     _add_missing_roads(cache, bbox, segments, buildings)
     _attach_places(cache, bbox, buildings)
+    _attach_grid3(cache, bbox, buildings)
     rp = cache / "rail.parquet"
     if rp.exists():
         r = _read(rp, bbox)
@@ -240,6 +306,8 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     props = Part("props")
     PR.LAMPS.clear()
     PR.SPOTS.clear()
+    A.FORECOURTS.clear()
+    A.SOLIDS.clear()
 
     # Ground, with the rail cuttings under road bridges left open (see _rail_profile).
     cut = _rail_cuttings(tbox, Sg, trees)
@@ -332,8 +400,9 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
                         r2 = M.dashes(pts, 0.14, py, offset=-width / 2 + k * lane_w)
                         if r2: paint.add(*r2, S.WHITE_PAINT)
                     if cls in ("motorway", "trunk") and not Sg["link"][i]:
-                        kb = _kerb(pts, -width / 2 - 0.3, y)
-                        if kb: kerbs.add(*kb, S.KERB)
+                        for run in _kerb_runs(i, pts, width, ox, oz, Sg, trees):
+                            kb = _kerb(run, -width / 2 - 0.3, y)
+                            if kb: kerbs.add(*kb, S.KERB)
                 else:
                     r2 = M.dashes(pts, 0.14, py)
                     if r2: paint.add(*r2, S.WHITE_PAINT)
@@ -425,6 +494,11 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
                 continue
             solid.append([round(float(h), 1), np.round(pts, 1).ravel().tolist()])
 
+    # ---- GRID3 points not on a drawn building: filling stations get a whole forecourt; all keep their names
+    _G["roof_h"] = roof_h
+    free = _grid3_free(tbox, ox, oz, B, Sg, trees, props, places, stats)
+    solid += A.SOLIDS
+
     parts = [ground, water, walks, roads, paint, kerbs, walls, roofs, props]
     tdir = out / "tiles" / str(geo.ZOOM) / str(tx)
     tdir.mkdir(parents=True, exist_ok=True)
@@ -440,7 +514,9 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     rdir.mkdir(parents=True, exist_ok=True)
     (rdir / f"{ty}.json").write_text(json.dumps({"tile": [geo.ZOOM, tx, ty], "lines": traffic, "b": solid, "pl": places, "lp": PR.LAMPS, "rl": rails_out,
                                                    "sg": furn["sg"], "bb": furn["bb"],
-                                                   "nm": _name_labels(tbox, ox, oz, B, trees, roof_h)}, separators=(",", ":")))
+                                                   "nm": _name_labels(tbox, ox, oz, B, trees, roof_h, free),
+                                                   "fs": list(A.FORECOURTS), "st": _settlements(tbox, ox, oz)},
+                                                  separators=(",", ":")))
     stats["bytes"] += size
     stats["tris"] += sum(sum(len(i) for i in p.idx) for p in parts)
 
@@ -1176,17 +1252,32 @@ def _places_table():
     return _PLACES
 
 
-def _name_labels(tbox, ox, oz, B, trees, roof_h, cap=160):
+FUEL_WORDS = ("filling station", "petrol station", "fuel station", "mega station", "gas station", "petroleum")
+
+
+def _fuel_label(p, nm, cat, B, trees):
+    """A filling station's label is its invented brand (grid3.brand), never the real company's name: the brand of
+    the fuel building it stands on, else one picked from the name. Other places keep their name."""
+    c, n = (cat or "").lower(), nm.lower()
+    if not ("gas_station" in c or "fuel" in c or any(w in n for w in FUEL_WORDS)
+            or any(f" {w.strip()} " in f" {n} " for w in G3.REAL_FUEL_BRANDS) and "automotive" in c):
+        return nm
+    for bi in trees["buildings"].query(p.buffer(30.0)):
+        if B.get("kind") is not None and B["kind"][bi] == "fuel" and B["geom"][bi].distance(p) < 30.0:
+            return B["pname"][bi]
+    return G3.brand(nm)[0]
+
+
+def _name_labels(tbox, ox, oz, B, trees, roof_h, free=None, cap=160):
     """[[name, group, x, z, y], ...]: each named place on this tile, over the building it is in (its roof),
-    or 4 m up where it stands in the open. Busiest first, one label per name within 40 m."""
+    or 4 m up where it stands in the open. Busiest first, one label per name within 40 m. Overture places first,
+    then GRID3 facilities (`free`, from _grid3_free) that Overture does not already name."""
     P = _places_table()
-    if P.get("pts") is None:
-        return []
     out, seen = [], []
-    hits = sorted(P["tree"].query(tbox, predicate="contains"), key=lambda k: -P["conf"][k])
+    hits = sorted(P["tree"].query(tbox, predicate="contains"), key=lambda k: -P["conf"][k]) if P.get("pts") is not None else []
     for k in hits:
         p = P["pts"][k]
-        nm = P["name"][k].strip()
+        nm = _fuel_label(p, P["name"][k].strip(), P["cat"][k], B, trees)
         if any(nm == s_nm and abs(p.x - sx) < 40 and abs(p.y - sz) < 40 for s_nm, sx, sz in seen):
             continue
         y = 4.0
@@ -1198,6 +1289,150 @@ def _name_labels(tbox, ox, oz, B, trees, roof_h, cap=160):
         out.append([nm, _label_group(P["cat"][k]), round(p.x - ox, 1), round(p.y - oz, 1), round(y, 1)])
         if len(out) >= cap:
             break
+    for nm, grp, x, z, y in free or []:
+        if len(out) >= cap:
+            break
+        if any((nm == s_nm or G3.similar(nm, s_nm)) and abs(x - sx) < 60 and abs(z - sz) < 60 for s_nm, sx, sz in seen):
+            continue
+        seen.append((nm, x, z))
+        out.append([nm, grp, round(x - ox, 1), round(z - oz, 1), round(y, 1)])
+    return out
+
+
+# ---- GRID3 (grid3.py): facilities that are not on a drawn building, filling station forecourts, settlement names
+def _g3_index(B):
+    g = B.get("g3")
+    if g is None:
+        return None
+    if "tree" not in g:
+        g["tree"] = STRtree(g["pts"])
+        g["by_bld"] = {}
+        for k in np.argsort(np.array([str(v or "") for v in g["id"]], dtype=object), kind="stable"):
+            if g["bld"][k] >= 0:
+                g["by_bld"].setdefault(int(g["bld"][k]), int(k))
+    return g
+
+
+def _forecourt_spot(p, B, Sg, trees, W):
+    """Where a forecourt for a station at point p fits: (canopy centre, along-street unit, away-from-street unit,
+    with kiosk) in world metres, or None. The canopy faces the nearest drivable road, set back past the
+    carriageway and sidewalk, slid along the road or further back until it is clear of roads, buildings and water."""
+    near = [j for j in trees["roads"].query(p, predicate="dwithin", distance=70.0)
+            if Sg["cls"][j] in S.DRIVABLE and not Sg["link"][j] and j not in Sg.get("decked", ())]
+    if near:
+        j = min(near, key=lambda j: (round(Sg["geom"][j].distance(p), 2), str(Sg["id"][j])))
+        line = Sg["geom"][j]
+        t = line.project(p)
+        q = np.asarray(line.interpolate(t).coords[0][:2])
+        a = np.asarray(line.interpolate(min(t + 3.0, line.length)).coords[0][:2]) - \
+            np.asarray(line.interpolate(max(t - 3.0, 0.0)).coords[0][:2])
+        ax = a / max(np.linalg.norm(a), 1e-6)
+        n = np.array([p.x, p.y]) - q
+        n = n - ax * (n @ ax)
+        if np.linalg.norm(n) < 0.5:
+            n = np.array([-ax[1], ax[0]])
+        sd = n / np.linalg.norm(n)
+        base = float(Sg["width"][j]) / 2 + 3.4 + A.CANOPY_D / 2
+        tries = [(base + back, slide) for back in (0.0, 4.0, 8.0) for slide in (0.0, -7.0, 7.0, -14.0, 14.0)]
+        origin = q
+    else:
+        ax, sd = np.array([1.0, 0.0]), np.array([0.0, 1.0])
+        tries = [(0.0, 0.0)]
+        origin = np.array([p.x, p.y])
+    for kiosk in (True, False):
+        for back, slide in tries:
+            cp = origin + sd * back + ax * slide
+            fp = A._rect(cp, ax, sd, A.CANOPY_W + 2.0, A.CANOPY_D + 1.0)
+            foot = shapely.Polygon(fp)
+            if kiosk:
+                foot = foot.union(shapely.Polygon(A._rect(cp + sd * (A.CANOPY_D / 2 + 4.5), ax, sd, 9.0, 5.5)))
+            if _forecourt_blocked(foot, B, Sg, trees, W):
+                continue
+            return cp, ax, sd, kiosk
+    return None
+
+
+def _forecourt_blocked(foot, B, Sg, trees, W):
+    for j in trees["roads"].query(foot.buffer(20.0)):
+        if Sg["cls"][j] in S.DRIVABLE and foot.intersects(Sg["geom"][j].buffer(float(Sg["width"][j]) / 2 + 1.0)):
+            return True
+    for b in trees["buildings"].query(foot.buffer(60.0)):
+        g = B["geom"][b]
+        if foot.intersects(g) and foot.intersection(g).area > 1.0:
+            return True
+    for w in trees["water"].query(foot):
+        if foot.intersects(W["geom"][w]):
+            return True
+    return False
+
+
+def _grid3_free(tbox, ox, oz, B, Sg, trees, props, places, stats):
+    """GRID3 facilities on this tile: labels for those matched to a building of this tile (over its roof) and for
+    free points (where they stand); a whole forecourt (A.forecourt) for each free filling station. Free points go
+    to the road file's places ("pl") too. Returns [(name, group, x, z, y)] in world metres for _name_labels."""
+    g = _g3_index(B)
+    if g is None:
+        return []
+    labels = []
+    # matched: one label per building, over its roof
+    for i in sorted(trees["buildings"].query(tbox, predicate="contains")):
+        k = g["by_bld"].get(int(i))
+        if k is None:
+            continue
+        stats["g3_on_building"] = stats.get("g3_on_building", 0) + 1
+        p = g["pts"][k] if B["geom"][i].contains(g["pts"][k]) else shapely.centroid(B["geom"][i])
+        y = (_G.get("roof_h") or {}).get(int(i))
+        nm = B["pname"][i]
+        if nm:
+            labels.append((nm, G3.LABEL_GROUP.get(g["kind"][k], "o"), p.x, p.y, (y or 4.0) + 1.2))
+    for k in sorted(g["tree"].query(tbox, predicate="contains"), key=lambda k: (str(g["id"][k] or ""), int(k))):
+        if g["dup"][k]:
+            stats["g3_same_as_overture"] = stats.get("g3_same_as_overture", 0) + 1
+            continue
+        if g["bld"][k] >= 0:
+            continue
+        p, kind, nm = g["pts"][k], g["kind"][k], g["name"][k]
+        y = 4.0
+        if kind == "fuel":
+            spot = _forecourt_spot(p, B, Sg, trees, _G["W"])
+            if spot is None:
+                stats["g3_fuel_no_room"] = stats.get("g3_fuel_no_room", 0) + 1
+                continue
+            cp, ax, sd, kiosk = spot
+            m = A.Mesh()
+            A.FRONT["keep_out"] = _road_keep_out(shapely.Polygon(A._rect(cp, ax, sd, A.CANOPY_W + 8, A.CANOPY_D + 14)), ox, oz, Sg, trees)
+            A.forecourt(m, cp - [ox, oz], ax, sd, G3.brand(g["id"][k]), kiosk=kiosk, name=nm)
+            A.FRONT["keep_out"] = None
+            arr = m.arrays()
+            if arr is not None:
+                props.add(arr[0], arr[1], arr[2], normals=arr[3])
+            stats["g3_forecourts"] = stats.get("g3_forecourts", 0) + 1
+            p = shapely.Point(cp)
+            y = A.CANOPY_H + 1.6
+        else:
+            stats["g3_free"] = stats.get("g3_free", 0) + 1
+        if nm:
+            places.append([kind, nm, round(p.x - ox, 1), round(p.y - oz, 1)])
+            labels.append((nm, G3.LABEL_GROUP.get(kind, "o"), p.x, p.y, y))
+    return labels
+
+
+_SETTLE = {}
+
+
+def _settlements(tbox, ox, oz):
+    """[[name, x, z, size 0..3, source "o"|"g"], ...]: settlement names whose point is on this tile (Overture
+    localities and neighbourhoods, GRID3 settlements where Overture has none; grid3.settlements)."""
+    if "tree" not in _SETTLE:
+        cache = Path(_G["cache"]) if _G.get("cache") else None
+        st = G3.settlements(cache, _G.get("bbox"), _proj, _G["trees"]["buildings"]) if cache else []
+        _SETTLE.update(rows=st, tree=STRtree(shapely.points([(r[0], r[1]) for r in st])) if st else None)
+    if _SETTLE["tree"] is None:
+        return []
+    out = []
+    for k in sorted(_SETTLE["tree"].query(tbox, predicate="contains")):
+        x, z, nm, size, src = _SETTLE["rows"][k]
+        out.append([nm, round(x - ox, 1), round(z - oz, 1), int(size), src])
     return out
 
 
@@ -1214,6 +1449,56 @@ def _blocks_road(poly, Sg, trees):
         if poly.intersects(carriage) and poly.intersection(carriage).area > 1.0:
             return True
     return False
+
+
+def _kerb_runs(i, pts, width, ox, oz, Sg, trees):
+    """Pieces of road i's centre line (tile-local, direction of travel) whose median kerb stays off every other
+    carriageway. Where a carriageway splits at an exit or a slip road, the kerb's line runs across the other road:
+    it stops there (Abuja, 2026-12-17: "a culvert at an exit is blocking the road"). Carriageways running the
+    other way (the far side of the same dual road) do not count. The game applies the same rule
+    (RoadNetwork.MedianKerb)."""
+    ln = shapely.segmentize(shapely.LineString(pts), 1.0)
+    c = np.asarray(ln.coords)
+    if len(c) < 2:
+        return []
+    d = np.diff(c, axis=0); d = np.vstack([d, d[-1:]])
+    d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-9)
+    left = np.stack([-d[:, 1], d[:, 0]], axis=1)            # x east, z north: left of travel
+    q = c + left * (width / 2 + 0.3)
+    bad = np.zeros(len(q), bool)
+    world = q + [ox, oz]
+    for j in trees["roads"].query(shapely.LineString(world).buffer(12.0)):
+        if j == i or Sg["cls"][j] not in S.DRIVABLE:
+            continue
+        g = Sg["geom"][j]
+        half = (min(float(Sg["width"][j]), 5.0) if Sg["link"][j] else float(Sg["width"][j])) / 2
+        dist = shapely.distance(shapely.points(world), g)
+        near = dist < half + 0.2
+        net = _G.get("net")
+        if near.any() and net is not None and net.has_deck(j):
+            # A flyover ramp counts only where it is still near the ground (where it leaves the road).
+            near &= net.height_at_points(j, world) <= 0.6
+        if not near.any():
+            continue
+        for k in np.where(near & ~bad)[0]:
+            s0 = g.project(shapely.Point(world[k])); a = g.interpolate(max(s0 - 1, 0)); b = g.interpolate(min(s0 + 1, g.length))
+            t = np.array([b.x - a.x, b.y - a.y])
+            if int(Sg["oneway"][j]) == -1:
+                t = -t
+            n = np.linalg.norm(t)
+            # The far side of the same dual road counts only well inside its lanes (kerbs stay along narrow
+            # medians, but not where the two carriageways cross: Lagos, 2026-12-17).
+            if n > 0 and (t @ d[k] >= -0.7 * n or dist[k] < half - 1.0):
+                bad[k] = True
+    runs, start = [], None
+    for k in range(len(c) + 1):
+        if k < len(c) and not bad[k]:
+            start = k if start is None else start
+        elif start is not None:
+            if k - start >= 3:
+                runs.append(c[start:k])
+            start = None
+    return runs
 
 
 def _kerb(pts, offset, y):
@@ -1298,9 +1583,12 @@ def _building(poly, B, i, ox, oz, walls, roofs, Sg, trees, props=None):
         m = A.Mesh()
         A.FRONT["dir"] = _front(poly, ox, oz, Sg, trees)
         A.FRONT["keep_out"] = _road_keep_out(poly, ox, oz, Sg, trees)
+        A.FRONT["brand"] = G3.brand_named(B["pname"][i]) if kind == "fuel" else None
+        A.FRONT["name"] = B["pname"][i]
         draw, colour, roof_kind, h = A.BUILDERS[kind](m, rings[0], h, geo.stable_hash(bid))
         A.FRONT["dir"] = None
         A.FRONT["keep_out"] = None
+        A.FRONT["brand"] = A.FRONT["name"] = None
         out = m.arrays()
         if out is not None and props is not None:
             props.add(out[0], out[1], out[2], normals=out[3])
@@ -1342,6 +1630,7 @@ def _init(cache, bbox=None):
     B, Sg, W = load(Path(cache), bbox)
     cent = shapely.centroid(B["geom"])
     _PLACES.clear()
+    _SETTLE.clear()
     FU.reset()
     _G.update(B=B, Sg=Sg, W=W, cache=cache, bbox=bbox, trees={"buildings": STRtree(cent), "roads": STRtree(Sg["geom"]),
                                                    "water": STRtree(W["geom"]),
@@ -1436,16 +1725,25 @@ def main(argv=None):
         total["furn_tris"] = total.get("furn_tris", 0) + st.get("furn_tris", 0)
         for k, v in st.get("furn", {}).items():
             total.setdefault("furn", {})[k] = total.setdefault("furn", {}).get(k, 0) + v
+        for k, v in st.items():
+            if k.startswith("g3_"):
+                total[k] = total.get(k, 0) + v
     (out / "index").mkdir(exist_ok=True)
     meta = {"name": name, "zoom": geo.ZOOM, "bbox": bbox, "tiles": sorted(built)}
     from . import extra_roads as XR
+    credits = []                                # map credits beyond OSM/Overture used by this build
     if (Path(cache) / XR.FILE).exists():
-        meta["credits"] = [XR.ATTRIBUTION]      # map credits beyond OSM/Overture used by this build
+        credits.append(XR.ATTRIBUTION)
+    if (Path(cache) / G3.FILE).exists():
+        credits.append(G3.ATTRIBUTION)
+    if credits:
+        meta["credits"] = credits
     (out / "index" / f"{name}.json").write_text(json.dumps(meta, separators=(",", ":")))
     print(f"built {len(built)} tiles in {time.time()-t0:.0f}s: {total['buildings']:,} buildings "
           f"({total['bad']} skipped), {total['road_m']/1000:.0f} km of road, {total['tris']:,} triangles, "
           f"{total['bytes']/1e6:.1f} MB; {total.get('on_road', 0):,} footprints on roads left out, {total.get('trimmed', 0):,} trimmed to the road edge; "
-          f"{total.get('furn_tris', 0):,} triangles of street furniture {dict(sorted(total.get('furn', {}).items()))}")
+          f"{total.get('furn_tris', 0):,} triangles of street furniture {dict(sorted(total.get('furn', {}).items()))}; "
+          f"GRID3 {dict(sorted((k, v) for k, v in total.items() if k.startswith('g3_')))}")
 
 
 if __name__ == "__main__":

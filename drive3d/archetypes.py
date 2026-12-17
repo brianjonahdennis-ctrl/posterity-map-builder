@@ -8,7 +8,12 @@ its type instead of a plain block:
   school     long cream blocks, zinc hip roof, low boundary wall around the plot, flagpole
   market     no walls: rows of stalls on posts under rusty corrugated roofs over the footprint
   hospital   white walls, flat roof, a blue board with a white H on posts (no Red Cross emblem: protected)
-  fuel       canopy on columns over pump islands, small kiosk; generic colours, no brand
+  fuel       concrete forecourt, canopy on columns over two pump islands, price board; the mapped building is
+             the kiosk. Invented brand colours only (grid3.brand). A GRID3 station with no building gets the
+             whole forecourt with its own kiosk (forecourt()).
+  police     light walls, blue band, blue board, flag       fire   red walls, engine bay doors, hose tower
+  post       cream walls, hip roof, pillar box, board       government  white walls, green band, flag
+  factory    grey shed, low gable roof, chimney             substation  control room in a fenced transformer yard
   generic    anything else keeps the normal building
 
 All geometry is plain triangles in the tile's local metres, flat shaded, coloured per vertex, added to the
@@ -316,25 +321,209 @@ def hospital(m: Mesh, ring, h, seed):
     return True, WHITE, "flat", eave
 
 
+# ---- filling stations (Hydra, 2026-12-17: "Put Grid3 in the game": a forecourt with canopy and pumps where a
+# station is, and the car's tank refills when it stops there). Invented brands only (grid3.brand): a coloured
+# band round the canopy, the pump heads and the price board, never a real company's name, logo or colours.
+CANOPY_W, CANOPY_D, CANOPY_H = 16.0, 9.0, 5.2
+PAD = (0.60, 0.59, 0.56)
+PUMP_SCREEN = (0.08, 0.10, 0.12)
+FORECOURTS = []     # filled by forecourt(): [x, z, yaw_deg, name] tile-local, read and cleared by build.py per tile
+SOLIDS = []         # footprints the car should hit (columns, kiosk): [height, [x, z, ...]] tile-local
+
+
+def _rect(c, ax, sd, w, d):
+    return np.array([c - ax * w / 2 - sd * d / 2, c + ax * w / 2 - sd * d / 2,
+                     c + ax * w / 2 + sd * d / 2, c - ax * w / 2 + sd * d / 2])
+
+
+def forecourt(m: Mesh, cp, ax, sd, brand, kiosk=True, name=None):
+    """Canopy on four columns over two pump islands, a concrete pad, a price board at the street (on -sd) and,
+    when `kiosk`, a small shop behind (on +sd). cp: canopy centre (tile-local x, z); ax along the street."""
+    cp, ax, sd = np.asarray(cp, float), np.asarray(ax, float), np.asarray(sd, float)
+    _, band, trim = brand
+    yaw = math.atan2(ax[1], ax[0])
+    cw, cd, ch = CANOPY_W, CANOPY_D, CANOPY_H
+    # concrete pad from the street edge to behind the kiosk, kept off roads and sidewalks
+    pad_c = cp + sd * (3.5 if kiosk else 0.5)
+    pad = _rect(pad_c, ax, sd, cw + 8.0, cd + (13.0 if kiosk else 6.0))
+    _flat_clear(m, pad, 0.045, PAD)
+    for dx in (-4.2, 4.2):
+        q = cp + ax * dx
+        m.box(q[0], q[1], 1.3, 4.4, 0.22, 0.0, -yaw, STONE)                    # island kerb
+        for dz in (-1.25, 1.25):
+            r = q + sd * dz
+            m.box(r[0], r[1], 0.7, 0.5, 1.55, 0.22, -yaw, WHITE)               # pump body
+            m.box(r[0], r[1], 0.74, 0.54, 0.38, 1.77, -yaw, band)              # pump head, brand colour
+            for face in (-1, 1):
+                s = r + ax * face * 0.375
+                m.box(s[0], s[1], 0.02, 0.36, 0.28, 1.15, -yaw, PUMP_SCREEN)  # display, both ends
+        for dz in (-2.05, 2.05):                                                 # columns at the island ends
+            q2 = q + sd * dz
+            m.box(q2[0], q2[1], 0.42, 0.42, ch, 0.22, -yaw, CANOPY)
+            SOLIDS.append([round(ch, 1), np.round(_rect(q2, ax, sd, 0.5, 0.5), 1).ravel().tolist()])
+    m.box(cp[0], cp[1], cw, cd, 0.8, ch, -yaw, band)                             # canopy: brand-coloured fascia all round
+    m.box(cp[0], cp[1], cw - 0.12, cd - 0.12, 0.03, ch + 0.8, -yaw, CANOPY)      # white top
+    m.box(cp[0], cp[1], cw - 0.5, cd - 0.5, 0.04, ch - 0.06, -yaw, WHITE)       # white soffit with the lights
+    # price board on a post at the street corner
+    pb = cp - sd * (cd / 2 - 1.0) + ax * (cw / 2 + 1.4)
+    if _clear_of_roads(pb, 0.8):
+        m.box(pb[0], pb[1], 0.25, 0.25, 3.0, 0.0, -yaw, METAL)
+        m.box(pb[0], pb[1], 1.5, 0.3, 2.2, 3.0, -yaw, band)
+        m.box(pb[0], pb[1], 1.2, 0.34, 1.2, 3.25, -yaw, trim)
+        SOLIDS.append([5.2, np.round(_rect(pb, ax, sd, 0.4, 0.4), 1).ravel().tolist()])
+    if kiosk:
+        kc = cp + sd * (cd / 2 + 4.5)
+        m.box(kc[0], kc[1], 8.0, 4.5, 3.3, 0.0, -yaw, (0.88, 0.86, 0.80))      # shop
+        m.box(kc[0], kc[1], 8.2, 4.7, 0.6, 3.1, -yaw, band)                     # fascia
+        door = kc - sd * 2.27
+        m.box(door[0], door[1], 3.4, 0.06, 2.2, 0.0, -yaw, (0.16, 0.22, 0.26))  # glass front
+        SOLIDS.append([3.7, np.round(_rect(kc, ax, sd, 8.0, 4.5), 1).ravel().tolist()])
+    FORECOURTS.append([round(float(cp[0]), 1), round(float(cp[1]), 1), round(math.degrees(yaw), 1), name or brand[0]])
+
+
+def _flat_clear(m: Mesh, quad, y, colour):
+    """A flat polygon at height y, minus roads and sidewalks (FRONT keep-out)."""
+    from shapely.geometry import Polygon
+    poly = Polygon(quad)
+    ko = FRONT.get("keep_out")
+    if ko is not None:
+        poly = poly.difference(ko)
+    for p in getattr(poly, "geoms", [poly]):
+        if p.geom_type != "Polygon" or p.area < 2.0:
+            continue
+        rings = [M.clean_ring(np.asarray(p.exterior.coords))]
+        if M.ring_area(rings[0]) < 0:
+            rings[0] = rings[0][::-1]
+        try:
+            pos, idx = M.flat_polygon(rings, y)
+        except Exception:
+            continue
+        m.add(pos, idx, colour)
+
+
 def fuel(m: Mesh, ring, h, seed):
     """Canopy over pump islands; the mapped building becomes the small kiosk behind."""
     f = _rect_frame(ring)
     if f is None:
         return True, WHITE, "flat", min(h, 4.0)
     e, c, ax, sd, l0, l1 = f
+    brand = FRONT.get("brand") or ("Fuel", CANOPY_BAND, WHITE)
+    cp = c - sd * (l1 / 2 + 1.5 + CANOPY_D / 2)    # canopy over the forecourt, street side of the kiosk
+    forecourt(m, cp, ax, sd, brand, kiosk=False, name=FRONT.get("name"))
+    return True, (0.88, 0.86, 0.80), "flat", min(max(h, 3.0), 4.5)
+
+
+# ---- public buildings from GRID3 (grid3.py): plain blocks made recognisable, generic, no emblems.
+POLICE_WALL = (0.80, 0.82, 0.84)
+POLICE_BLUE = (0.10, 0.20, 0.45)
+FIRE_RED = (0.62, 0.13, 0.10)
+ROLLER = (0.74, 0.74, 0.70)
+FLAG_GREEN = (0.0, 0.53, 0.32)
+
+
+def _flag(m, p, height=8.0):
+    if not _clear_of_roads(p, 1.0):
+        return
+    m.cylinder(p[0], p[1], 0.07, 0.0, height, METAL, 6)
+    m.box(p[0] + 0.6, p[1], 1.2, 0.04, 0.8, height - 1.0, 0.0, FLAG_GREEN)    # green-white-green
+    m.box(p[0] + 0.6, p[1], 0.4, 0.05, 0.8, height - 1.0, 0.0, WHITE)
+
+
+def _board(m, p, ax, colour, w=3.0, hgt=1.2, post=2.4):
+    """A sign board on two posts (no lettering: the name floats over the roof in the game)."""
+    if not _clear_of_roads(p, 1.0):
+        return
     yaw = math.atan2(ax[1], ax[0])
-    cp = c - sd * (l1 / 2 + 6.0)             # canopy over the forecourt, street side of the kiosk
-    cw, cd, ch = 16.0, 9.0, 5.2
-    for dx in (-5.0, 5.0):
-        q = cp + ax * dx
-        m.box(q[0], q[1], 0.5, 0.5, ch, 0.0, -yaw, CANOPY)
-        for dz in (-1.2, 1.2):                                            # pumps
-            r = q + sd * dz
-            m.box(r[0], r[1], 0.6, 0.45, 1.6, 0.25, -yaw, WHITE)
-        m.box(q[0], q[1], 1.2, 3.6, 0.25, 0.0, -yaw, STONE)              # island kerb
-    m.box(cp[0], cp[1], cw, cd, 0.7, ch, -yaw, CANOPY)                   # canopy slab
-    m.box(cp[0], cp[1], cw + 0.1, cd + 0.1, 0.3, ch + 0.2, -yaw, CANOPY_BAND)
-    return True, WHITE, "flat", min(max(h, 3.0), 4.5)
+    for dx in (-w * 0.38, w * 0.38):
+        q = p + ax * dx
+        m.box(q[0], q[1], 0.12, 0.12, post + hgt, 0.0, -yaw, METAL)
+    m.box(p[0], p[1], w, 0.12, hgt, post, -yaw, colour)
+    m.box(p[0], p[1], w * 0.9, 0.16, hgt * 0.22, post + hgt * 0.39, -yaw, WHITE)   # white stripe
+
+
+def police(m: Mesh, ring, h, seed):
+    f = _rect_frame(ring)
+    eave = max(h, 3.8)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        yaw = math.atan2(ax[1], ax[0])
+        m.box(c[0], c[1], l0 + 0.3, l1 + 0.3, 0.7, eave - 0.6, -yaw, POLICE_BLUE)   # blue band under the roof
+        _board(m, c - sd * (l1 / 2 + 3.0), ax, POLICE_BLUE)
+        _flag(m, c - sd * (l1 / 2 + 3.0) + ax * (l0 / 2 + 1.0))
+    return True, POLICE_WALL, "flat", eave
+
+
+def fire(m: Mesh, ring, h, seed):
+    f = _rect_frame(ring)
+    eave = max(h, 6.0)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        yaw = math.atan2(ax[1], ax[0])
+        n = max(1, min(3, int(l0 // 5.0)))
+        for i in range(n):                                                   # engine bay doors on the front
+            q = c - sd * (l1 / 2 + 0.05) + ax * ((i - (n - 1) / 2) * 4.6)
+            m.box(q[0], q[1], 3.8, 0.1, 4.2, 0.0, -yaw, ROLLER)
+        t = e[0] + (ax + sd) * 1.6                                           # hose-drying tower at a corner
+        m.box(t[0], t[1], 2.6, 2.6, eave + 5.0, 0.0, -yaw, FIRE_RED)
+    return True, FIRE_RED, "flat", eave
+
+
+def post(m: Mesh, ring, h, seed):
+    f = _rect_frame(ring)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        p = c - sd * (l1 / 2 + 2.0) + ax * min(l0 / 2 - 1.0, 3.0)
+        if _clear_of_roads(p, 0.6):
+            m.cylinder(p[0], p[1], 0.3, 0.0, 1.3, (0.70, 0.12, 0.08), 10)    # pillar box
+            m.cylinder(p[0], p[1], 0.34, 1.3, 1.45, DARK, 10)
+        _board(m, c - sd * (l1 / 2 + 3.5) - ax * 2.0, ax, (0.12, 0.40, 0.25), 2.6, 1.0, 2.2)
+    return True, CREAM, "hip", max(min(h, 5.0), 3.4)
+
+
+def government(m: Mesh, ring, h, seed):
+    f = _rect_frame(ring)
+    eave = max(h, 4.5)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        yaw = math.atan2(ax[1], ax[0])
+        m.box(c[0], c[1], l0 + 0.4, l1 + 0.4, 0.5, eave - 0.2, -yaw, FLAG_GREEN)   # green parapet band
+        _flag(m, c - sd * (l1 / 2 + 4.0), 9.0)
+    return True, WHITE, "flat", eave
+
+
+def factory(m: Mesh, ring, h, seed):
+    f = _rect_frame(ring)
+    eave = max(h, 7.0)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        if l0 * l1 > 120:
+            m.gable(e, eave, min(0.18 * l1, 3.5), ZINC if seed % 2 else RUST, 0.4)   # low-pitch shed roof
+            corner = c + ax * (l0 / 2 - 1.5) + sd * (l1 / 2 + 1.2)        # behind the shed, away from the street
+            if _clear_of_roads(corner, 1.0):
+                m.cylinder(corner[0], corner[1], 0.7, 0.0, eave + 12.0, (0.55, 0.50, 0.46), 10)   # chimney
+            return True, (0.66, 0.65, 0.62), "none", eave
+    return True, (0.66, 0.65, 0.62), "flat", eave
+
+
+def substation(m: Mesh, ring, h, seed):
+    """Control room inside a fenced yard of transformers."""
+    f = _rect_frame(ring)
+    if f:
+        e, c, ax, sd, l0, l1 = f
+        yaw = math.atan2(ax[1], ax[0])
+        from shapely.geometry import Polygon
+        poly = Polygon(ring)
+        if poly.is_valid and poly.area > 6:
+            yard = poly.buffer(9.0, join_style=2).exterior
+            pts = np.asarray(yard.coords)[:-1]
+            for i in range(len(pts)):
+                _wall_clear(m, pts[i], pts[(i + 1) % len(pts)], 2.4, 0.08, (0.32, 0.33, 0.33))
+            for j, dx in enumerate((-3.0, 0.0, 3.0)):
+                q = c - sd * (l1 / 2 + 4.5) + ax * dx
+                if _clear_of_roads(q, 1.5):
+                    m.box(q[0], q[1], 1.8, 1.4, 2.0, 0.0, -yaw, (0.42, 0.45, 0.40))   # transformer
+                    m.cylinder(q[0], q[1], 0.12, 2.0, 3.1, (0.75, 0.55, 0.35), 6)   # bushing
+    return True, (0.78, 0.76, 0.70), "flat", max(min(h, 4.0), 3.0)
 
 
 def _letter_h(m, p, ax, sd, board, y, size, yaw):
@@ -379,4 +568,6 @@ def _wall_seg(m: Mesh, a, b, h, t, colour):
     m.box(c[0], c[1], L, t, h, 0.0, -math.atan2(d[1], d[0]), colour)
 
 
-BUILDERS = {"church": church, "mosque": mosque, "school": school, "market": market, "hospital": hospital, "fuel": fuel}
+BUILDERS = {"church": church, "mosque": mosque, "school": school, "market": market, "hospital": hospital, "fuel": fuel,
+            "police": police, "fire": fire, "post": post, "government": government, "factory": factory,
+            "substation": substation}

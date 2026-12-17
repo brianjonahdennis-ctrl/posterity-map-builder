@@ -210,8 +210,15 @@ def _missing_roads():
         print("  ms_missing_roads.parquet: not in the R2 cache; building without the extra roads", flush=True)
 
 
+def _grid3():
+    # GRID3 Nigeria points (drive3d/grid3.py: settlement names, facilities, filling stations), made offline on the
+    # Mac with `python -m drive3d.grid3` and put in R2 by hand as nigeria/v1/cache/grid3.parquet.
+    if not (CACHE / "grid3.parquet").exists():
+        print("  grid3.parquet: not in the R2 cache; building without GRID3 places", flush=True)
+
+
 OPTIONAL = {"power.parquet": _fetch_power, "divisions.parquet": _fetch_divisions,
-            "ms_missing_roads.parquet": _missing_roads}
+            "ms_missing_roads.parquet": _missing_roads, "grid3.parquet": _grid3}
 
 
 def _manifest():
