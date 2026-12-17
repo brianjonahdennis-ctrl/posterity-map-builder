@@ -206,7 +206,43 @@ def deck_spans(line, rules):
     return result
 
 
-def deck_profile(stations, spans):
+CLEARANCE = 5.8   # deck surface above the road it crosses: ~4.8 m free under the 0.8 m fascia
+
+
+def deck_crossings(i, full, spans, Sg, trees):
+    """Where this deck passes over another road: (station, start, end, needed height). Hydra, 2026-12-17:
+    "This bridge is too low to drive under" - a deck shorter than ~190 m never reached 6 m on the smooth
+    profile, so over the Port Harcourt-Aba Expressway it stood about 3 m high, a wall across the road."""
+    out = []
+    for sp in spans:
+        if len(sp) == 3:
+            lo, hi = sp[0] - sp[2], sp[1] + sp[2]
+        else:
+            lo, hi = sp[0], sp[1]
+        lo, hi = max(lo, 0.0), min(hi, full.length)
+        if hi - lo < 4:
+            continue
+        lvl = sp[3] if len(sp) == 4 else 1
+        piece = shapely.ops.substring(full, lo, hi)
+        for j in trees["roads"].query(piece.buffer(1.0)):
+            if j == i or Sg["cls"][j] not in S.DRIVABLE:
+                continue
+            under = max([(r.get("value") or 0) for r in (Sg["levels"][j] or [])] + [0])
+            if under >= lvl:
+                continue
+            x = Sg["geom"][j].intersection(piece)
+            for pt in getattr(x, "geoms", [x]):
+                if pt.is_empty or pt.geom_type != "Point":
+                    continue
+                c = full.project(pt)
+                # A road that meets the deck at its end is a junction, not a road passing underneath.
+                if c - lo < 20.0 or hi - c < 20.0 or pt.distance(Sg["geom"][j].boundary) < 3.0:
+                    continue
+                out.append((c, lo, hi, CLEARANCE + 6.0 * under))
+    return out
+
+
+def deck_profile(stations, spans, crossings=()):
     # Approximate a 6 m rise. Keep the ramps inside the tagged interval so
     # ground-level junctions outside that interval retain their original level.
     # A 3-tuple (start, end, ramp) is a short overpass: flat on [start, end], ramps of `ramp` m outside it.
@@ -222,6 +258,13 @@ def deck_profile(stations, spans):
         lvl = sp[3] if len(sp) == 4 else 1
         t = np.clip(np.minimum(stations-start,end-stations)/min(86. * lvl,.42*(end-start)),0,1)
         height = np.maximum(height, min(6. * lvl,(end-start)*.032)*t*t*(3-2*t))
+    # Full clearance over every road the deck crosses, ramping down to the deck's ends, as steep as needed.
+    for c, lo, hi, need in crossings:
+        run = np.where(stations < c, c - lo, hi - c)
+        # level for 12 m either side of the road below, then a smooth ramp to the deck's end
+        t = np.clip(1 - (np.abs(stations - c) - 12.0) / np.maximum(run - 12.0, 1.0), 0, 1)
+        inside = (stations >= lo) & (stations <= hi)
+        height = np.maximum(height, np.where(inside, need * t * t * (3 - 2 * t), 0.0))
     return height
 
 
@@ -359,9 +402,10 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
                     if r2: paint.add(*r2, S.WHITE_PAINT)
 
             if spans:
+                cross = deck_crossings(i, full, spans, Sg, trees)
                 def lift(xz):
                     points = shapely.points(xz + [ox,oz])
-                    return deck_profile(shapely.line_locate_point(full, points), spans)
+                    return deck_profile(shapely.line_locate_point(full, points), spans, cross)
                 heights = lift(pts)
                 if heights.max() < .01:
                     continue

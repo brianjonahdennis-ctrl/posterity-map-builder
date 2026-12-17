@@ -307,7 +307,7 @@ def put(key, path=None, body=None, ctype="application/octet-stream"):
 
 # Done markers. "state2" since 2026-12-16 (overpass railings and pillars, railway tracks): blocks with
 # only an old "state" marker are built again so the whole country has them.
-STATE = "state3"   # state3: real lane widths from OpenStreetMap (2026-12-16)
+STATE = "state4"   # state4: 5.8 m clearance where a deck crosses a road; culvert railing gaps (2026-12-17)
 
 
 def done_blocks():
