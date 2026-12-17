@@ -360,7 +360,7 @@ def put(key, path=None, body=None, ctype="application/octet-stream"):
 
 # Done markers. "state2" since 2026-12-16 (overpass railings and pillars, railway tracks): blocks with
 # only an old "state" marker are built again so the whole country has them.
-STATE = "state7"   # state7: network-wide flyover ramps (decks.py), street furniture, Microsoft missing roads (2026-12-17)
+STATE = "state8"   # state8: median kerb cuts, GRID3 places and filling stations, compound walls off roads, street lamps on smaller streets (2026-12-17)
 
 
 def done_blocks():
