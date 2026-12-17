@@ -312,6 +312,7 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     water = Part("water", roughness=0.2)
     walks = Part("walks", roughness=0.9)
     props = Part("props")
+    PR.LAMPS.clear()
 
     # Ground, with the rail cuttings under road bridges left open (see _rail_profile).
     cut = _rail_cuttings(tbox, Sg, trees)
@@ -491,7 +492,7 @@ def build_tile(tx, ty, B, Sg, W, trees, out: Path, stats: dict):
     size = (tdir / f"{ty}.glb.gz").stat().st_size
     rdir = out / "roads" / str(geo.ZOOM) / str(tx)
     rdir.mkdir(parents=True, exist_ok=True)
-    (rdir / f"{ty}.json").write_text(json.dumps({"tile": [geo.ZOOM, tx, ty], "lines": traffic, "b": solid, "pl": places, "rl": rails_out,
+    (rdir / f"{ty}.json").write_text(json.dumps({"tile": [geo.ZOOM, tx, ty], "lines": traffic, "b": solid, "pl": places, "lp": PR.LAMPS, "rl": rails_out,
                                                    "nm": _name_labels(tbox, ox, oz, B, trees, roof_h)}, separators=(",", ":")))
     stats["bytes"] += size
     stats["tris"] += sum(sum(len(i) for i in p.idx) for p in parts)

@@ -179,6 +179,11 @@ BANNER = (0.10, 0.11, 0.14)
 BANNER_MARK = (0.96, 0.71, 0.0)   # Posterity gold
 
 
+# Lamp heads placed in the tile being built, tile-local [x, z, height]: written to the road file as "lp" so the
+# game can switch them on at night (Hydra, 2026-12-17: "night time where the streetlights come on").
+LAMPS = []
+
+
 def _street_light(x, z, dx, dz, part, banner=False):
     """8 m pole with a 1.8 m arm reaching over the road (dx, dz: unit vector towards the road).
     banner: a dark Posterity flag with a gold mark hangs off the pole, facing the traffic."""
@@ -197,6 +202,7 @@ def _street_light(x, z, dx, dz, part, banner=False):
     part.add(*w, POLE); part.add(*r, POLE)
     w, r, b = M.box(x + dx * 1.75, z + dz * 1.75, 0.6, 0.25, 0.14, y=7.7, yaw=yaw)
     part.add(*w, POLE); part.add(*r, POLE); part.add(*b, LAMP)
+    LAMPS.append([round(x + dx * 1.75, 1), round(z + dz * 1.75, 1), 7.6])
 
 
 def _clear(pt: Point, B, Sg, trees, own: int) -> bool:
