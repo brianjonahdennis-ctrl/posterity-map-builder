@@ -1,0 +1,6 @@
+# Posterity map builder (OpenStreetMap / Overture -> 3D tiles). Python 3.9+.
+numpy==2.0.2
+shapely==2.0.7
+pyarrow==21.0.0
+mapbox-earcut==2.1.0
+boto3>=1.34

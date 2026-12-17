@@ -1,0 +1,61 @@
+{
+  "madalla-zuma": {
+    "label": "Madalla to Zuma Rock",
+    "bbox": [
+      7.17,
+      9.07,
+      7.27,
+      9.17
+    ],
+    "notes": "First look and phone-speed check. Abuja-Kaduna road from Madalla past Zuma Rock.",
+    "routes": [
+      {
+        "name": "madalla-zuma",
+        "from": [
+          9.0975,
+          7.2181
+        ],
+        "to": [
+          9.16,
+          7.2185
+        ],
+        "label": "Zuba junction to Suleja, past Zuma Rock"
+      }
+    ]
+  },
+  "abuja-cbd": {
+    "label": "Central Abuja",
+    "bbox": [
+      7.46,
+      9.04,
+      7.53,
+      9.09
+    ],
+    "notes": "Taller buildings and wide roads: a heavier test for 4 GB phones.",
+    "routes": []
+  },
+  "port-harcourt": {
+    "label": "Port Harcourt",
+    "bbox": [
+      6.985,
+      4.795,
+      7.03,
+      4.842
+    ],
+    "notes": "Vertical slice for the realistic look (16 Dec 2026): dual-carriageway trunk road through central Port Harcourt, dense frontage. Data cut from the Nigeria cache.",
+    "routes": [
+      {
+        "name": "port-harcourt-trunk",
+        "from": [
+          4.7998799,
+          7.0062384
+        ],
+        "to": [
+          4.836,
+          7.0163
+        ],
+        "label": "Port Harcourt trunk road, south to north"
+      }
+    ]
+  }
+}
