@@ -565,7 +565,10 @@ def _wall_seg(m: Mesh, a, b, h, t, colour):
     if L < 0.3:
         return
     c = (np.asarray(a) + np.asarray(b)) / 2
-    m.box(c[0], c[1], L, t, h, 0.0, -math.atan2(d[1], d[0]), colour)
+    # meshes.box turns (x, z) counter-clockwise by yaw, so the wall's own angle, not its negative: the minus sign
+    # mirrored every slanted wall about its centre, so walls cut back from a road came back across it (Hydra,
+    # 2026-12-17: a school wall across the Herbert Macaulay Way slip road in Yaba).
+    m.box(c[0], c[1], L, t, h, 0.0, math.atan2(d[1], d[0]), colour)
 
 
 BUILDERS = {"church": church, "mosque": mosque, "school": school, "market": market, "hospital": hospital, "fuel": fuel,
